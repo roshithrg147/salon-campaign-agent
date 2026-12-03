@@ -218,6 +218,7 @@ function createSheetsSync({ config, db, sheetsClient = null }) {
 
       const seenPhones = new Set();
       const quarantineWrites = [];
+      const upsertRows = [];
       let validCount = 0;
       let eligibleConsentedCount = 0;
       let invalidCount = 0;
@@ -267,13 +268,34 @@ function createSheetsSync({ config, db, sheetsClient = null }) {
           eligibleConsentedCount++;
         }
 
-        // Preserve Postgres-owned opted_out = TRUE unconditionally on conflict!
+        upsertRows.push([
+          config.salonId,
+          phoneE164,
+          rawName.slice(0, 120),
+          eligibilityStatus,
+          sheetEligible,
+          consentSource,
+          consentRecordedAt,
+        ]);
+      }
+
+      // Batched multi-row upserts (500 rows/query -> ~11 round-trips for 5k+ contacts instead of 5k sequential RTTs).
+      // Preserve Postgres-owned opted_out = TRUE unconditionally on conflict!
+      const UPSERT_BATCH_SIZE = 500;
+      for (let start = 0; start < upsertRows.length; start += UPSERT_BATCH_SIZE) {
+        const chunk = upsertRows.slice(start, start + UPSERT_BATCH_SIZE);
+        const params = [];
+        const placeholders = chunk.map((tuple, idx) => {
+          const base = idx * 7;
+          params.push(...tuple);
+          return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, NOW())`;
+        });
         await db.query(
           `INSERT INTO campaign_contacts (
              salon_id, phone_e164, display_name, eligibility_status, sheet_eligible,
              consent_source, consent_recorded_at, updated_at
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+           VALUES ${placeholders.join(", ")}
            ON CONFLICT (salon_id, phone_e164) DO UPDATE
            SET display_name = EXCLUDED.display_name,
                eligibility_status = EXCLUDED.eligibility_status,
@@ -281,15 +303,7 @@ function createSheetsSync({ config, db, sheetsClient = null }) {
                consent_source = COALESCE(EXCLUDED.consent_source, campaign_contacts.consent_source),
                consent_recorded_at = COALESCE(campaign_contacts.consent_recorded_at, EXCLUDED.consent_recorded_at),
                updated_at = NOW()`,
-          [
-            config.salonId,
-            phoneE164,
-            rawName.slice(0, 120),
-            eligibilityStatus,
-            sheetEligible,
-            consentSource,
-            consentRecordedAt,
-          ]
+          params
         );
       }
 

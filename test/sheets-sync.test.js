@@ -46,14 +46,16 @@ test("syncFromSheet fails loudly on missing headers, quarantines invalid/dupes, 
       if (sql.includes("INSERT INTO campaign_contacts")) {
         // Verify SQL never resets opted_out on conflict
         assert.equal(sql.includes("opted_out = FALSE"), false);
-        upserted.push({
-          phone: params[1],
-          name: params[2],
-          eligibilityStatus: params[3],
-          sheetEligible: params[4],
-          consentSource: params[5],
-          consentDate: params[6],
-        });
+        for (let i = 0; i < params.length; i += 7) {
+          upserted.push({
+            phone: params[i + 1],
+            name: params[i + 2],
+            eligibilityStatus: params[i + 3],
+            sheetEligible: params[i + 4],
+            consentSource: params[i + 5],
+            consentDate: params[i + 6],
+          });
+        }
       }
       return { rows: [] };
     },
