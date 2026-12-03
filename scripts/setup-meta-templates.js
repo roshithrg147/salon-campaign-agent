@@ -39,9 +39,9 @@ function buildMarketingTemplateSpec(sampleImageHandle) {
       header,
       {
         type: "BODY",
-        text: "Hi {{1}}, {{2}}",
+        text: "Hi {{1}}, we have a special salon update for you this week: {{2}}. Tap the button below if you would like to know more or book your visit with us.",
         example: {
-          body_text: [["Priya", "Enjoy 20% off our Signature Hydra Facial this week at Natural's Unisex Salon!"]],
+          body_text: [["Priya", "Enjoy 20% off our Signature Hydra Facial this week at Natural's Unisex Salon"]],
         },
       },
       {
@@ -69,7 +69,7 @@ function buildOwnerDigestTemplateSpec() {
     components: [
       {
         type: "BODY",
-        text: "Daily Campaign Summary ({{1}}): {{2}} sent, {{3}} delivered, {{4}} capped, {{5}} leads. Top poster: {{6}}. Status: {{7}}.",
+        text: "Hello! Here is your daily WhatsApp salon campaign summary for {{1}}. Today we sent {{2}} campaign messages, with {{3}} confirmed delivered, {{4}} frequency capped by WhatsApp, and {{5}} warm customer leads generated. Your top performing poster today was {{6}}. The current campaign status is {{7}} in your control panel.",
         example: {
           body_text: [["2026-12-03", "30", "27", "2", "6", "Poster #2 (3 leads)", "ACTIVE"]],
         },
