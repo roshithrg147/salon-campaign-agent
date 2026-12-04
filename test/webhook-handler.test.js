@@ -67,6 +67,7 @@ function createWebhookMockDb(nowMs) {
         created_at: new Date(nowMs - 60000).toISOString(),
       },
     ],
+    testSends: [],
     events: [],
   };
 
@@ -74,9 +75,9 @@ function createWebhookMockDb(nowMs) {
     const s = sql.replace(/\s+/g, " ").trim();
 
     if (s.startsWith("INSERT INTO campaign_events")) {
-      const dedupKey = params[1];
-      if (state.events.some((e) => e.dedup_key === dedupKey)) return { rows: [] };
-      const ev = { id: state.events.length + 1, dedup_key: dedupKey, event_type: params[2], wamid: params[3], customer_phone: params[4] };
+      const [salonId, dedupKey] = params;
+      if (state.events.some((e) => e.salon_id === salonId && e.dedup_key === dedupKey)) return { rows: [] };
+      const ev = { id: state.events.length + 1, salon_id: salonId, dedup_key: dedupKey, event_type: params[2], wamid: params[3], customer_phone: params[4] };
       state.events.push(ev);
       return { rows: [{ id: ev.id }] };
     }
@@ -86,15 +87,28 @@ function createWebhookMockDb(nowMs) {
       return { rows: d ? [{ ...d }] : [] };
     }
 
-    if (s.includes("AND wamid IS NULL AND status IN ('SENDING', 'SENDING_UNKNOWN')")) {
-      const d = state.dispatches.find(
-        (x) =>
-          x.salon_id === params[0] &&
-          x.customer_phone === params[1] &&
-          x.wamid === null &&
-          (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
-      );
-      return { rows: d ? [{ ...d }] : [] };
+    if (s.includes("FROM campaign_test_sends WHERE salon_id = $1 AND wamid = $2")) {
+      const t = state.testSends.find((x) => x.salon_id === params[0] && x.wamid === params[1]);
+      return { rows: t ? [{ ...t }] : [] };
+    }
+
+    if (s.includes("FROM campaigns WHERE salon_id = $1 AND status = 'ACTIVE' LIMIT 1")) {
+      const c = state.campaigns.find((x) => x.salon_id === params[0] && x.status === "ACTIVE");
+      return { rows: c ? [{ id: c.id }] : [] };
+    }
+
+    if (s.includes("FROM campaign_dispatches WHERE salon_id = $1") && s.includes("AND wamid IS NULL AND status IN ('SENDING', 'SENDING_UNKNOWN')")) {
+      const rows = state.dispatches
+        .filter(
+          (x) =>
+            x.salon_id === params[0] &&
+            x.customer_phone === params[1] &&
+            x.wamid === null &&
+            (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+        )
+        .slice(0, 2)
+        .map((x) => ({ ...x, phone: x.customer_phone }));
+      return { rows };
     }
 
     if (s.startsWith("UPDATE campaign_dispatches SET wamid = $2")) {
@@ -103,14 +117,56 @@ function createWebhookMockDb(nowMs) {
       return { rows: [] };
     }
 
+    if (s.includes("FROM campaign_test_sends WHERE salon_id = $1") && s.includes("AND wamid IS NULL AND status IN ('SENDING', 'SENDING_UNKNOWN')")) {
+      const rows = state.testSends
+        .filter(
+          (x) =>
+            x.salon_id === params[0] &&
+            x.recipient_phone === params[1] &&
+            x.wamid === null &&
+            (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+        )
+        .slice(0, 2)
+        .map((x) => ({ ...x, phone: x.recipient_phone }));
+      return { rows };
+    }
+
+    if (s.startsWith("UPDATE campaign_test_sends SET wamid = $2")) {
+      const t = state.testSends.find((x) => x.id === params[0]);
+      if (t && t.wamid === null) t.wamid = params[1];
+      return { rows: [] };
+    }
+
+    if (s.startsWith("UPDATE campaign_test_sends SET status = $2")) {
+      const t = state.testSends.find((x) => x.id === params[0]);
+      if (!t) return { rows: [] };
+      const terminal = new Set(["FAILED", "CAPPED_131049", "HELD_FOR_QUALITY", "RESOLVED_MANUAL"]);
+      if (terminal.has(t.status)) return { rows: [] };
+      const rank = { QUEUED: 0, SENDING: 1, SENDING_UNKNOWN: 1, ACCEPTED: 2, DELIVERED: 3, READ: 4 };
+      const nextIsTerminal = params.length >= 5 ? Boolean(params[4]) : terminal.has(params[1]);
+      const nextRank = params.length >= 6 ? Number(params[5]) : rank[params[1]] ?? 99;
+      const curRank = rank[t.status] ?? 99;
+      if (!nextIsTerminal && curRank >= nextRank) return { rows: [] };
+      t.status = params[1];
+      t.meta_error_code = params[2] ?? t.meta_error_code;
+      t.meta_error_detail = params[3] ?? t.meta_error_detail;
+      return { rows: [{ id: t.id, status: t.status }] };
+    }
+
     if (s.startsWith("UPDATE campaign_dispatches SET status = $2")) {
       const d = state.dispatches.find((x) => x.id === params[0]);
-      if (d) {
-        d.status = params[1];
-        d.meta_error_code = params[2] ?? d.meta_error_code;
-        d.meta_error_detail = params[3] ?? d.meta_error_detail;
-      }
-      return { rows: [] };
+      if (!d) return { rows: [] };
+      const terminal = new Set(["FAILED", "CAPPED_131049", "HELD_FOR_QUALITY", "RESOLVED_MANUAL"]);
+      if (terminal.has(d.status)) return { rows: [] };
+      const rank = { QUEUED: 0, SENDING: 1, SENDING_UNKNOWN: 1, ACCEPTED: 2, DELIVERED: 3, READ: 4 };
+      const nextIsTerminal = params.length >= 5 ? Boolean(params[4]) : terminal.has(params[1]);
+      const nextRank = params.length >= 6 ? Number(params[5]) : rank[params[1]] ?? 99;
+      const curRank = rank[d.status] ?? 99;
+      if (!nextIsTerminal && curRank >= nextRank) return { rows: [] };
+      d.status = params[1];
+      d.meta_error_code = params[2] ?? d.meta_error_code;
+      d.meta_error_detail = params[3] ?? d.meta_error_detail;
+      return { rows: [{ id: d.id, status: d.status }] };
     }
 
     if (s.includes("AND status IN ('ACCEPTED', 'DELIVERED', 'READ')")) {
@@ -341,4 +397,119 @@ test("Inbound webhooks handle Quick Reply LEAD + single EXP-1 handoff, NOT_INTER
   assert.equal(unmContact.opted_out, true);
   assert.equal(sentReplies.length, 2);
   assert.match(sentReplies[1].text, /unsubscribed/i);
+});
+
+test("Fail-closed webhook WABA/phone_number_id isolation, ambiguous recipient_id refusal & error_data.details", async () => {
+  const nowMs = Date.parse("2026-12-04T06:00:00Z");
+  const configNoWaba = loadConfig({ SALON_ID: "salon_test", PHONE_NUMBER_ID: "PN_CAMP" }, { skipValidation: true });
+  const db1 = createWebhookMockDb(nowMs);
+  const handlerNoWaba = createWebhookHandler({ config: configNoWaba, db: db1, metaApi: {}, campaignWorker: { setCampaignStatus: async () => {} } });
+
+  // Co-subscribed app (PN_AURA) + metadata-less WABA event when WABA_ID unset -> dropped with 0 DB writes
+  const ignored = await handlerNoWaba.handleWebhookPayload({
+    object: "whatsapp_business_account",
+    entry: [
+      { id: "WABA_CAMP", changes: [{ value: { metadata: { phone_number_id: "PN_AURA" }, statuses: [{ id: "w_other", status: "sent" }] } }] },
+      { id: "WABA_CAMP", changes: [{ value: { statuses: [{ id: "w_meta", status: "sent" }] } }] },
+    ],
+  }, nowMs);
+  assert.equal(ignored.ignoredChanges, 2);
+  assert.equal(db1.state.events.length, 0);
+
+  // With WABA_ID configured, metadata-less statuses/messages MUST still be dropped (D5), while non-message WABA events pass
+  const configWaba = loadConfig({ SALON_ID: "salon_test", PHONE_NUMBER_ID: "PN_CAMP", WABA_ID: "WABA_CAMP" }, { skipValidation: true });
+  const db2 = createWebhookMockDb(nowMs);
+  db2.state.testSends.push(
+    { id: "t_a", salon_id: "salon_test", campaign_id: "camp_1", recipient_phone: "+919876500001", status: "SENDING", wamid: null, created_at: new Date(nowMs).toISOString() },
+    { id: "t_b", salon_id: "salon_test", campaign_id: "camp_1", recipient_phone: "+919876500001", status: "SENDING", wamid: null, created_at: new Date(nowMs).toISOString() },
+    { id: "t_c", salon_id: "salon_test", campaign_id: "camp_1", recipient_phone: "+919876500002", status: "ACCEPTED", wamid: "w_det", created_at: new Date(nowMs).toISOString() }
+  );
+  const handlerWaba = createWebhookHandler({ config: configWaba, db: db2, metaApi: {}, campaignWorker: { setCampaignStatus: async () => {} } });
+
+  const ignoredMissingPhone = await handlerWaba.handleWebhookPayload({
+    object: "whatsapp_business_account",
+    entry: [
+      { id: "WABA_CAMP", changes: [{ value: { statuses: [{ id: "w_det", status: "delivered" }] } }] },
+      { id: "WABA_CAMP", changes: [{ value: { messages: [{ id: "m_no_meta", from: "919876500002", type: "text", text: { body: "STOP" } }] } }] },
+    ],
+  }, nowMs);
+  assert.equal(ignoredMissingPhone.ignoredChanges, 2);
+  assert.equal(db2.state.events.length, 0);
+
+  // Ambiguous recipient_id reconciliation (>=2 SENDING rows for same phone) refuses guess
+  const ambigRes = await handlerWaba.handleStatusUpdate({ id: "w_unknown_2", status: "delivered", recipient_id: "919876500001", timestamp: "300" }, nowMs);
+  assert.equal(ambigRes.unmatched, true);
+  assert.equal(db2.state.testSends[0].wamid, null);
+  assert.equal(db2.state.testSends[1].wamid, null);
+
+  // error_data.details captured on failure
+  const detRes = await handlerWaba.handleStatusUpdate(
+    { id: "w_det", status: "failed", timestamp: "301", errors: [{ code: 131026, title: "Message undeliverable", error_data: { details: "Target not on WhatsApp" } }] },
+    nowMs
+  );
+  assert.equal(detRes.isTestSend, true);
+  assert.match(db2.state.testSends[2].meta_error_detail, /Target not on WhatsApp/);
+});
+
+test("Test-send isolation vs ACTIVE campaign pause on 131042, 131026 non-fatal exclusion, and concurrent SQL rank guard", async () => {
+  const nowMs = Date.parse("2026-12-04T06:00:00Z");
+  const config = loadConfig({ SALON_ID: "salon_test", PHONE_NUMBER_ID: "PN_CAMP", WABA_ID: "WABA_CAMP" }, { skipValidation: true });
+  const db = createWebhookMockDb(nowMs);
+  db.state.campaigns.push({ id: "camp_draft", salon_id: "salon_test", status: "DRAFT", pause_reason: null });
+  db.state.testSends.push({ id: "t_draft", salon_id: "salon_test", campaign_id: "camp_draft", recipient_phone: "+919876500010", status: "ACCEPTED", wamid: "w_test_131042", created_at: new Date(nowMs).toISOString() });
+
+  const pauses = [];
+  const alerts = [];
+  const syncs = [];
+  const handler = createWebhookHandler({
+    config,
+    db,
+    metaApi: {},
+    campaignWorker: {
+      setCampaignStatus: async (arg) => pauses.push(arg),
+      notifyOwnerOnPause: async (arg) => alerts.push(arg),
+    },
+    sheetsSync: { enqueueSync: async (p) => syncs.push(p) },
+  });
+
+  // 131026 on customer dispatch does NOT pause campaign
+  db.state.dispatches[0].wamid = "w_131026";
+  await handler.handleStatusUpdate({ id: "w_131026", status: "failed", timestamp: "100", errors: [{ code: 131026, title: "Undeliverable" }] }, nowMs);
+  assert.equal(pauses.length, 0);
+
+  // Concurrent webhook race between SELECT ('ACCEPTED') and SQL rank UPDATE ('READ' committed in parallel)
+  const origQuery = db.query;
+  db.query = async (sql, params) => {
+    if (sql.replace(/\s+/g, " ").includes("UPDATE campaign_dispatches SET status = $2")) {
+      db.state.dispatches[0].status = "READ"; // Another worker upgraded to READ just before our UPDATE!
+      db.state.dispatches[0].wamid = "w_race";
+    }
+    return origQuery(sql, params);
+  };
+  db.state.dispatches[0].status = "ACCEPTED";
+  db.state.dispatches[0].wamid = "w_race";
+  const raceRes = await handler.handleStatusUpdate({ id: "w_race", status: "delivered", timestamp: "150" }, nowMs);
+  assert.equal(raceRes.stale, true);
+  assert.equal(db.state.dispatches[0].status, "READ");
+  db.query = origQuery;
+
+  // Test-send 131042 skips customer sheetsSync and pauses ACTIVE camp_1 (not DRAFT camp_draft!)
+  const fatalRes = await handler.handleWebhookPayload({
+    object: "whatsapp_business_account",
+    entry: [{
+      id: "WABA_CAMP",
+      changes: [{
+        value: {
+          metadata: { phone_number_id: "PN_CAMP" },
+          statuses: [{ id: "w_test_131042", status: "failed", timestamp: "200", errors: [{ code: 131042, title: "Business eligibility payment issue" }] }],
+        },
+      }],
+    }],
+  }, nowMs);
+  assert.equal(fatalRes.statuses[0].circuitTripped, true);
+  assert.equal(pauses.length, 1);
+  assert.equal(pauses[0].campaignId, "camp_1");
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].errorCode, 131042);
+  assert.equal(syncs.some((p) => p === "+919876500010"), false);
 });

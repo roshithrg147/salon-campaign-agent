@@ -19,12 +19,16 @@ CREATE TABLE IF NOT EXISTS campaigns (
   send_end_hour     SMALLINT NOT NULL DEFAULT 19,
   rotation_cursor   INTEGER NOT NULL DEFAULT 0,
   pause_reason      TEXT,
+  pause_alert_sent_at TIMESTAMPTZ,
   approved_at       TIMESTAMPTZ,
   completed_at      TIMESTAMPTZ,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (salon_id, id)
 );
+
+ALTER TABLE campaigns
+  ADD COLUMN IF NOT EXISTS pause_alert_sent_at TIMESTAMPTZ;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_campaign_per_salon
   ON campaigns (salon_id) WHERE status = 'ACTIVE';
@@ -68,6 +72,12 @@ CREATE TABLE IF NOT EXISTS campaign_contacts (
   PRIMARY KEY (salon_id, phone_e164)
 );
 
+CREATE INDEX IF NOT EXISTS idx_contacts_eligible
+  ON campaign_contacts (salon_id, last_contacted_at ASC NULLS FIRST, created_at ASC)
+  WHERE eligibility_status = 'ELIGIBLE'
+    AND opted_out = FALSE
+    AND consent_recorded_at IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS campaign_dispatches (
   id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   salon_id            VARCHAR(64) NOT NULL DEFAULT 'default',
@@ -106,17 +116,68 @@ CREATE INDEX IF NOT EXISTS idx_dispatches_unknown_reconcile
   WHERE wamid IS NULL AND status IN ('SENDING','SENDING_UNKNOWN');
 CREATE INDEX IF NOT EXISTS idx_dispatches_campaign_poster
   ON campaign_dispatches (campaign_id, poster_id, status);
+CREATE INDEX IF NOT EXISTS idx_dispatches_observed_blocker
+  ON campaign_dispatches (salon_id, created_at DESC)
+  WHERE status = 'FAILED' AND meta_error_code IN (10, 190, 131031, 131042);
+CREATE INDEX IF NOT EXISTS idx_dispatches_delivered_proof
+  ON campaign_dispatches (salon_id, created_at DESC)
+  WHERE status IN ('DELIVERED', 'READ');
+CREATE INDEX IF NOT EXISTS idx_dispatches_stale_sending
+  ON campaign_dispatches (salon_id, sending_started_at)
+  WHERE status = 'SENDING';
+
+CREATE TABLE IF NOT EXISTS campaign_test_sends (
+  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  salon_id           VARCHAR(64) NOT NULL DEFAULT 'default',
+  campaign_id        UUID NOT NULL,
+  poster_id          UUID NOT NULL,
+  slot_index         SMALLINT NOT NULL CHECK (slot_index BETWEEN 1 AND 4),
+  recipient_phone    VARCHAR(20) NOT NULL,
+  wamid              VARCHAR(160) UNIQUE,
+  status             VARCHAR(24) NOT NULL DEFAULT 'SENDING'
+                     CHECK (status IN (
+                       'SENDING','SENDING_UNKNOWN',
+                       'ACCEPTED','DELIVERED','READ','FAILED','CAPPED_131049','HELD_FOR_QUALITY'
+                     )),
+  meta_error_code    INTEGER,
+  meta_error_detail  TEXT,
+  sending_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (salon_id, campaign_id) REFERENCES campaigns(salon_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (salon_id, campaign_id, poster_id) REFERENCES campaign_posters(salon_id, campaign_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_test_sends_salon_created
+  ON campaign_test_sends (salon_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_test_sends_observed_blocker
+  ON campaign_test_sends (salon_id, created_at DESC)
+  WHERE status = 'FAILED' AND meta_error_code IN (10, 190, 131031, 131042);
+CREATE INDEX IF NOT EXISTS idx_test_sends_delivered_proof
+  ON campaign_test_sends (salon_id, created_at DESC)
+  WHERE status IN ('DELIVERED', 'READ');
+CREATE INDEX IF NOT EXISTS idx_test_sends_unknown_reconcile
+  ON campaign_test_sends (salon_id, recipient_phone, created_at DESC)
+  WHERE wamid IS NULL AND status IN ('SENDING', 'SENDING_UNKNOWN');
+CREATE INDEX IF NOT EXISTS idx_test_sends_stale_sending
+  ON campaign_test_sends (salon_id, sending_started_at)
+  WHERE status = 'SENDING';
 
 CREATE TABLE IF NOT EXISTS campaign_events (
   id               BIGSERIAL PRIMARY KEY,
   salon_id         VARCHAR(64) NOT NULL DEFAULT 'default',
-  dedup_key        VARCHAR(220) NOT NULL UNIQUE,
+  dedup_key        VARCHAR(220) NOT NULL,
   event_type       VARCHAR(32) NOT NULL,
   wamid            VARCHAR(160),
   customer_phone   VARCHAR(20),
   payload          JSONB NOT NULL,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE campaign_events
+  DROP CONSTRAINT IF EXISTS campaign_events_dedup_key_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_campaign_events_salon_dedup
+  ON campaign_events (salon_id, dedup_key);
 
 CREATE TABLE IF NOT EXISTS sheets_sync_queue (
   salon_id         VARCHAR(64) NOT NULL DEFAULT 'default',

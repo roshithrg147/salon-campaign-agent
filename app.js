@@ -7,6 +7,8 @@ const multer = require("multer");
 
 const {
   loadConfig,
+  parseHttpOrigin,
+  maskPhone,
   getIstTodayIso,
   timingSafeStringEqual,
   logEvent,
@@ -74,9 +76,22 @@ function renderControlPanelHtml(config) {
     .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 18px; }
     .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 14px; }
     label { display: block; font-size: 0.82rem; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
-    input[type="text"], input[type="number"] { width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 0.95rem; }
-    input:focus, button:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+    input[type="text"], input[type="number"], select { width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 0.95rem; background: #fff; }
+    input:focus, select:focus, button:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
     .readonly-box { padding: 9px 10px; border: 1px dashed var(--border); border-radius: 6px; background: #f9fafb; font-size: 0.85rem; color: var(--muted); word-break: break-all; }
+    .health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin-bottom: 10px; }
+    .health-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: #f9fafb; font-size: 0.86rem; }
+    .health-item strong { display: block; font-size: 0.76rem; text-transform: uppercase; color: var(--muted); margin-bottom: 3px; }
+    .issue-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .issue-item { padding: 8px 12px; border-radius: 6px; font-size: 0.88rem; font-weight: 500; }
+    .issue-item.blocker { background: var(--danger-bg); color: var(--danger); border: 1px solid #fca5a5; }
+    .issue-item.warning { background: var(--warn-bg); color: var(--warn); border: 1px solid #fcd34d; }
+    .issue-item.ok { background: var(--ok-bg); color: var(--ok); border: 1px solid #86efac; }
+    .status-chip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; border: 1px solid var(--border); }
+    .status-chip.ok { background: var(--ok-bg); color: var(--ok); border-color: #86efac; }
+    .status-chip.err { background: var(--danger-bg); color: var(--danger); border-color: #fca5a5; }
+    .status-chip.warn { background: var(--warn-bg); color: var(--warn); border-color: #fcd34d; }
+    .inline-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .posters-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
     @media (max-width: 980px) { .posters-grid { grid-template-columns: repeat(2, 1fr); } }
     @media (max-width: 600px) { .posters-grid { grid-template-columns: 1fr; } }
@@ -123,6 +138,24 @@ function renderControlPanelHtml(config) {
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+    <div id="metaHealthCard" class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+        <div>
+          <h2 style="margin:0;">Meta Pre-Flight Health</h2>
+          <div id="metaHealthMeta" style="font-size:0.82rem; color:var(--muted);">Checking Meta Graph &amp; recent delivery proofs...</div>
+        </div>
+        <button id="refreshHealthBtn" class="btn-secondary btn-sm" type="button">Refresh Meta Health</button>
+      </div>
+      <div id="metaHealthGrid" class="health-grid"></div>
+      <div id="metaHealthIssues" class="issue-list"></div>
+      <div id="forceApproveWrap" style="display:none; margin-top:10px; padding:10px 12px; border-radius:6px; background:var(--warn-bg); border:1px solid #fcd34d; font-size:0.88rem;">
+        <label style="display:flex; align-items:center; gap:8px; margin:0; color:var(--warn); cursor:pointer;">
+          <input id="forceApproveChk" type="checkbox" style="width:16px; height:16px;" />
+          <span>Force Approve while Meta Graph/WABA verification is unavailable (confirmed 131042/auth/template blockers still fail closed)</span>
+        </label>
+      </div>
+    </div>
+
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
         <h2 style="margin:0;">Campaign Studio (4-Poster Rotation)</h2>
@@ -162,12 +195,22 @@ function renderControlPanelHtml(config) {
 
       <div class="actions-bar">
         <div id="eligibilityHint" style="font-size:0.88rem; color:var(--muted);"></div>
-        <div class="btn-group">
-          <button id="saveSettingsBtn" class="btn-secondary" type="button">Save Settings</button>
-          <button id="testSendBtn" class="btn-secondary" type="button">Send Test to My Phone</button>
-          <button id="approveBtn" class="btn-primary" type="button">Approve &amp; Activate (1-Click)</button>
-          <button id="pauseBtn" class="btn-secondary" type="button" style="display:none;">Pause</button>
-          <button id="archiveBtn" class="btn-danger" type="button" style="display:none;">Archive</button>
+        <div class="inline-row">
+          <select id="testSlotSelect" aria-label="Test poster slot" style="width:auto; min-width:130px;">
+            <option value="">All uploaded</option>
+            <option value="1">Poster #1</option>
+            <option value="2">Poster #2</option>
+            <option value="3">Poster #3</option>
+            <option value="4">Poster #4</option>
+          </select>
+          <input id="testPhoneInput" type="text" maxlength="20" placeholder="Optional phone (default: Owner)" style="width:220px;" />
+          <div class="btn-group">
+            <button id="saveSettingsBtn" class="btn-secondary" type="button">Save Settings</button>
+            <button id="testSendBtn" class="btn-secondary" type="button">Send Test to My Phone</button>
+            <button id="approveBtn" class="btn-primary" type="button">Approve &amp; Activate (1-Click)</button>
+            <button id="pauseBtn" class="btn-secondary" type="button" style="display:none;">Pause</button>
+            <button id="archiveBtn" class="btn-danger" type="button" style="display:none;">Archive</button>
+          </div>
         </div>
       </div>
     </div>
@@ -208,10 +251,40 @@ function renderControlPanelHtml(config) {
         </table>
       </div>
     </div>
+
+    <div class="card">
+      <h2>Recent Test Sends (Live Webhook Verdicts)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Time</th><th>Slot</th><th>Recipient</th><th>Status</th><th>Detail / Error</th><th>WAMID</th></tr>
+          </thead>
+          <tbody id="testSendsBody">
+            <tr><td colspan="6" style="color:var(--muted);">No tracked test sends recorded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Next Dispatch Queue Preview <span id="queuePreviewSubtitle" style="font-size:0.85rem; font-weight:400; color:var(--muted);"></span></h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>#</th><th>Guest Name</th><th>Phone</th><th>Projected Slot</th><th>Poster Slogan</th></tr>
+          </thead>
+          <tbody id="queuePreviewBody">
+            <tr><td colspan="5" style="color:var(--muted);">Loading queue preview...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </div>
 
   <script>
     let state = null;
+    let fastPollTimer = null;
+    let fastPollUntilMs = 0;
     const headers = { "X-Requested-With": "fetch" };
 
     function showToast(msg, kind = "ok") {
@@ -226,8 +299,90 @@ function renderControlPanelHtml(config) {
         headers: { ...headers, ...(opts.headers || {}) },
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      if (!res.ok) {
+        const err = new Error(data.error || ("HTTP " + res.status));
+        if (Array.isArray(data.blockers)) err.blockers = data.blockers;
+        throw err;
+      }
       return data;
+    }
+
+    function renderMetaHealthIssues(blockers, warnings, emptyOkMsg) {
+      const box = document.getElementById("metaHealthIssues");
+      box.innerHTML = "";
+      for (const b of (blockers || [])) {
+        const div = document.createElement("div");
+        div.className = "issue-item blocker";
+        div.textContent = "BLOCKER [" + b.code + "]: " + b.message;
+        box.appendChild(div);
+      }
+      for (const w of (warnings || [])) {
+        const div = document.createElement("div");
+        div.className = "issue-item warning";
+        div.textContent = "WARNING [" + w.code + "]: " + w.message;
+        box.appendChild(div);
+      }
+      if ((!blockers || blockers.length === 0) && (!warnings || warnings.length === 0) && emptyOkMsg) {
+        const div = document.createElement("div");
+        div.className = "issue-item ok";
+        div.textContent = emptyOkMsg;
+        box.appendChild(div);
+      }
+    }
+
+    function renderMetaHealth(health) {
+      const metaEl = document.getElementById("metaHealthMeta");
+      const grid = document.getElementById("metaHealthGrid");
+      const forceWrap = document.getElementById("forceApproveWrap");
+      const forceChk = document.getElementById("forceApproveChk");
+      grid.innerHTML = "";
+
+      if (!health) return;
+      metaEl.textContent = "Checked: " + (health.checkedAt || "now") +
+        (health.cached ? " (cached)" : " (live)") +
+        " · API Mode: " + (health.marketingApiMode || "standard");
+
+      const cells = [
+        ["Graph API", health.graphReachable ? "REACHABLE" : "UNREACHABLE"],
+        ["Phone", health.phone ? (health.phone.status + " / " + (health.phone.healthStatus || health.phone.qualityRating) + " (Name: " + (health.phone.nameStatus || "UNKNOWN") + ")") : "UNVERIFIED"],
+        ["WABA", health.waba ? health.waba.accountReviewStatus : (health.wabaIdConfigured ? "UNVERIFIED" : "NO WABA_ID")],
+        ["Marketing Tpl", health.templates?.marketing?.status || "UNKNOWN"],
+        ["Alert Tpl", health.templates?.alert?.status || "UNKNOWN"],
+        ["Observed Blocker", health.observedBlocker ? ("Error " + health.observedBlocker.code) : "NONE"],
+      ];
+      for (const [k, v] of cells) {
+        const card = document.createElement("div");
+        card.className = "health-item";
+        const strong = document.createElement("strong");
+        strong.textContent = k;
+        const val = document.createElement("span");
+        val.textContent = String(v);
+        card.appendChild(strong);
+        card.appendChild(val);
+        grid.appendChild(card);
+      }
+
+      const blockers = health.blockers || [];
+      const warnings = health.warnings || [];
+      renderMetaHealthIssues(
+        blockers,
+        warnings,
+        "Ready to launch — Meta Graph health & delivery readiness verified."
+      );
+
+      const unverifiedOnly = blockers.length > 0 && blockers.every((b) => b.code === "GRAPH_API_UNREACHABLE" || b.code === "NO_WABA_ID");
+      forceWrap.style.display = unverifiedOnly ? "block" : "none";
+      if (!unverifiedOnly && forceChk) forceChk.checked = false;
+    }
+
+    async function loadMetaHealth(forceRefresh = false) {
+      try {
+        const path = forceRefresh ? "/api/meta/health?refresh=1" : "/api/meta/health";
+        const health = await api(path);
+        renderMetaHealth(health);
+      } catch (err) {
+        document.getElementById("metaHealthMeta").textContent = "Pre-Flight check failed: " + err.message;
+      }
     }
 
     function renderPosters(campaign, posters) {
@@ -441,6 +596,106 @@ function renderControlPanelHtml(config) {
       }
     }
 
+    function renderTestSends(rows) {
+      const body = document.getElementById("testSendsBody");
+      body.innerHTML = "";
+      if (!rows || rows.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 6;
+        td.style.color = "var(--muted)";
+        td.textContent = "No tracked test sends recorded yet.";
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+      for (const r of rows) {
+        const tr = document.createElement("tr");
+        const tdTime = document.createElement("td");
+        tdTime.textContent = String(r.created_at || "").slice(0, 19).replace("T", " ");
+        const tdSlot = document.createElement("td");
+        tdSlot.textContent = "Poster #" + r.slot_index;
+        const tdPhone = document.createElement("td");
+        tdPhone.textContent = r.maskedPhone || "unknown";
+        const tdStatus = document.createElement("td");
+        const chip = document.createElement("span");
+        const chipCls = (r.status === "DELIVERED" || r.status === "READ")
+          ? "ok"
+          : (r.status === "FAILED" || r.status === "CAPPED_131049" || r.status === "HELD_FOR_QUALITY")
+            ? "err"
+            : "warn";
+        chip.className = "status-chip " + chipCls;
+        chip.textContent = r.status;
+        tdStatus.appendChild(chip);
+        const tdErr = document.createElement("td");
+        tdErr.textContent = r.meta_error_code ? ("[" + r.meta_error_code + "] " + (r.meta_error_detail || "")) : (r.meta_error_detail || "—");
+        const tdWamid = document.createElement("td");
+        tdWamid.textContent = r.wamid ? ("..." + String(r.wamid).slice(-14)) : "—";
+        tr.append(tdTime, tdSlot, tdPhone, tdStatus, tdErr, tdWamid);
+        body.appendChild(tr);
+      }
+    }
+
+    function renderQueuePreview(preview) {
+      const sub = document.getElementById("queuePreviewSubtitle");
+      const body = document.getElementById("queuePreviewBody");
+      body.innerHTML = "";
+      const items = preview?.items || [];
+      sub.textContent = preview?.campaignName
+        ? ("(" + preview.campaignName + " · " + preview.campaignStatus + " · " + items.length + " queued)")
+        : "";
+      if (items.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 5;
+        td.style.color = "var(--muted)";
+        td.textContent = "No eligible consented guests currently in queue.";
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+      items.forEach((item, idx) => {
+        const tr = document.createElement("tr");
+        const cells = [
+          String(idx + 1),
+          item.displayName || "Valued Guest",
+          item.maskedPhone || "unknown",
+          item.posterSlot ? ("Poster #" + item.posterSlot) : "—",
+          item.posterSlogan || "—",
+        ];
+        for (const val of cells) {
+          const td = document.createElement("td");
+          td.textContent = String(val);
+          tr.appendChild(td);
+        }
+        body.appendChild(tr);
+      });
+    }
+
+    function stopFastPoll() {
+      if (fastPollTimer) {
+        clearInterval(fastPollTimer);
+        fastPollTimer = null;
+      }
+    }
+
+    function maybeManageFastPoll(testRows) {
+      const hasPending = (testRows || []).some((r) => r.status === "SENDING" || r.status === "ACCEPTED");
+      if (!hasPending && Date.now() >= fastPollUntilMs) {
+        stopFastPoll();
+      }
+    }
+
+    function startFastPoll() {
+      fastPollUntilMs = Date.now() + 60000;
+      if (fastPollTimer) return;
+      fastPollTimer = setInterval(async () => {
+        try {
+          await loadStatus();
+        } catch (_) {}
+      }, 4000);
+    }
+
     async function loadStatus() {
       state = await api("/api/status");
       const c = state.campaign;
@@ -498,7 +753,22 @@ function renderControlPanelHtml(config) {
       renderPosters(c, state.posters);
       renderFunnel(state.funnel, state.today);
       renderUnknowns(state.unknownDispatches);
+      renderTestSends(state.recentTestSends);
+      renderQueuePreview(state.queuePreview);
+      maybeManageFastPoll(state.recentTestSends);
     }
+
+    document.getElementById("refreshHealthBtn").addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try {
+        await loadMetaHealth(true);
+        showToast("Meta Pre-Flight Health refreshed.");
+      } catch (err) {
+        showToast("Health refresh failed: " + err.message, "err");
+      } finally {
+        e.target.disabled = false;
+      }
+    });
 
     document.getElementById("newDraftBtn").addEventListener("click", async () => {
       try {
@@ -540,23 +810,61 @@ function renderControlPanelHtml(config) {
     document.getElementById("testSendBtn").addEventListener("click", async (e) => {
       if (!state?.campaign) return;
       e.target.disabled = true;
-      showToast("Sending live WhatsApp preview to Owner phone...", "warn");
+      const slotVal = document.getElementById("testSlotSelect").value;
+      const testPhoneVal = document.getElementById("testPhoneInput").value.trim();
+      showToast("Sending tracked WhatsApp preview...", "warn");
       try {
-        const out = await api("/api/campaigns/" + state.campaign.id + "/test-send", { method: "POST" });
-        showToast("Test preview sent (" + out.sent + "/" + out.results.length + " posters).");
-      } catch (err) { showToast("Test send failed: " + err.message, "err"); }
-      finally { e.target.disabled = false; }
+        const payload = {
+          ...(slotVal ? { slotIndex: Number(slotVal) } : {}),
+          ...(testPhoneVal ? { testPhone: testPhoneVal } : {}),
+        };
+        const out = await api("/api/campaigns/" + state.campaign.id + "/test-send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (out.sent > 0 && out.failed === 0 && out.ambiguous === 0) {
+          showToast("Meta accepted " + out.sent + " test send(s) to " + out.maskedRecipient + " — watching live delivery webhooks...", "ok");
+        } else if (out.sent === 0 && out.failed > 0) {
+          const firstErr = out.results?.find((r) => !r.ok)?.errorMessage || "Meta rejected request";
+          showToast("Test send failed immediately (" + out.failed + " failed): " + firstErr, "err");
+        } else {
+          showToast(
+            "Test batch: " + out.sent + " accepted, " + out.failed + " failed, " + out.ambiguous + " unknown (" + out.maskedRecipient + ").",
+            "warn"
+          );
+        }
+        startFastPoll();
+        await loadStatus();
+        loadMetaHealth(false).catch(() => {});
+      } catch (err) {
+        showToast("Test send failed: " + err.message, "err");
+      } finally {
+        e.target.disabled = false;
+      }
     });
 
     document.getElementById("approveBtn").addEventListener("click", async (e) => {
       if (!state?.campaign) return;
       e.target.disabled = true;
-      showToast("Approving and uploading posters to Meta...", "warn");
+      showToast("Checking Pre-Flight health & uploading posters to Meta...", "warn");
       try {
-        await api("/api/campaigns/" + state.campaign.id + "/approve", { method: "POST" });
+        const forceApprove = Boolean(document.getElementById("forceApproveChk")?.checked);
+        await api("/api/campaigns/" + state.campaign.id + "/approve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ forceApprove }),
+        });
         showToast("Campaign APPROVED & ACTIVE! Creatives locked.");
         await loadStatus();
-      } catch (err) { showToast("Approve failed: " + err.message, "err"); e.target.disabled = false; }
+        loadMetaHealth(false).catch(() => {});
+      } catch (err) {
+        if (Array.isArray(err.blockers)) {
+          renderMetaHealthIssues(err.blockers, [], "");
+        }
+        showToast("Approve blocked: " + err.message, "err");
+        e.target.disabled = false;
+      }
     });
 
     document.getElementById("pauseBtn").addEventListener("click", async () => {
@@ -587,6 +895,7 @@ function renderControlPanelHtml(config) {
     });
 
     loadStatus().catch((err) => showToast(err.message, "err"));
+    loadMetaHealth(false).catch(() => {});
     setInterval(() => loadStatus().catch(() => {}), 30000);
   </script>
 </body>
@@ -686,11 +995,28 @@ function createApp(deps) {
     if (xrw !== "fetch") {
       return res.status(403).json({ error: "Missing X-Requested-With: fetch CSRF header" });
     }
-    if (config.appOrigin) {
-      const origin = req.headers.origin;
-      if (origin && origin !== config.appOrigin) {
+    const configuredAllowed =
+      config.allowedOrigins instanceof Set && config.allowedOrigins.size > 0
+        ? config.allowedOrigins
+        : (() => {
+            const fallback = parseHttpOrigin(config.appOrigin);
+            return fallback ? new Set([fallback]) : new Set();
+          })();
+
+    const rawOrigin = req.headers.origin;
+    if (rawOrigin !== undefined) {
+      const parsedOrigin = parseHttpOrigin(rawOrigin);
+      if (!parsedOrigin) {
+        return res.status(403).json({ error: "Invalid Origin header" });
+      }
+      if (config.isProduction && configuredAllowed.size === 0) {
         return res.status(403).json({ error: "Origin mismatch" });
       }
+      if (configuredAllowed.size > 0 && !configuredAllowed.has(parsedOrigin)) {
+        return res.status(403).json({ error: "Origin mismatch" });
+      }
+    } else if (config.isProduction && configuredAllowed.size === 0) {
+      return res.status(403).json({ error: "Origin mismatch" });
     }
     return next();
   }
@@ -786,6 +1112,16 @@ function createApp(deps) {
 
   app.use("/api", requireAdminAuth, requireCsrfGuard);
 
+  app.get("/api/meta/health", async (req, res) => {
+    try {
+      const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
+      const health = await campaignWorker.getMetaHealth({ forceRefresh });
+      res.json(health);
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ error: err.message });
+    }
+  });
+
   app.get("/api/status", async (req, res) => {
     try {
       let campRes = await db.query(
@@ -865,6 +1201,19 @@ function createApp(deps) {
         [config.salonId]
       );
 
+      const recentTestSendsRes = await db.query(
+        `SELECT id, campaign_id, slot_index, recipient_phone, wamid, status, meta_error_code, meta_error_detail, created_at, updated_at
+         FROM campaign_test_sends
+         WHERE salon_id = $1
+         ORDER BY created_at DESC
+         LIMIT 10`,
+        [config.salonId]
+      );
+
+      const queuePreview = campaignWorker.getNextDispatchPreview
+        ? await campaignWorker.getNextDispatchPreview({ limit: 15 })
+        : { campaignId: campaign.id, campaignName: campaign.name, campaignStatus: campaign.status, items: [] };
+
       const funnel = (funnelRes.rows || []).map((r) => ({
         slotIndex: r.slot_index,
         assigned: Number(r.assigned),
@@ -894,9 +1243,22 @@ function createApp(deps) {
         },
         unknownDispatches: (unknownRes.rows || []).map((u) => ({
           id: u.id,
-          maskedPhone: u.customer_phone.slice(0, 4) + "****" + u.customer_phone.slice(-4),
+          maskedPhone: maskPhone(u.customer_phone),
           sending_started_at: u.sending_started_at,
         })),
+        recentTestSends: (recentTestSendsRes.rows || []).map((t) => ({
+          id: t.id,
+          campaignId: t.campaign_id,
+          slot_index: t.slot_index,
+          maskedPhone: maskPhone(t.recipient_phone),
+          wamid: t.wamid,
+          status: t.status,
+          meta_error_code: t.meta_error_code,
+          meta_error_detail: t.meta_error_detail,
+          created_at: t.created_at,
+          updated_at: t.updated_at,
+        })),
+        queuePreview,
         sheets: {
           ...sheetsSync.getHealthStatus(),
           pendingQueue: Number(queueRes.rows?.[0]?.cnt || 0),
@@ -1103,10 +1465,18 @@ function createApp(deps) {
 
   app.post("/api/campaigns/:id/test-send", async (req, res) => {
     try {
-      const slotIndex = req.body?.slotIndex !== undefined ? Number(req.body.slotIndex) : null;
+      let slotIndex = null;
+      const rawSlot = req.body?.slotIndex;
+      if (rawSlot !== undefined && rawSlot !== null && String(rawSlot).trim() !== "") {
+        slotIndex = Number(rawSlot);
+        if (!Number.isInteger(slotIndex) || slotIndex < 1 || slotIndex > 4) {
+          return res.status(400).json({ error: "slotIndex must be an integer between 1 and 4" });
+        }
+      }
       const out = await campaignWorker.sendTestToOwner({
         campaignId: req.params.id,
         slotIndex,
+        testPhone: req.body?.testPhone || null,
       });
       res.json(out);
     } catch (err) {
@@ -1117,11 +1487,16 @@ function createApp(deps) {
 
   app.post("/api/campaigns/:id/approve", async (req, res) => {
     try {
-      const camp = await campaignWorker.approveCampaign(req.params.id);
+      const camp = await campaignWorker.approveCampaign(req.params.id, {
+        forceApprove: Boolean(req.body?.forceApprove),
+      });
       res.json(camp);
     } catch (err) {
       const status = err instanceof CampaignLifecycleError || err instanceof TemplateParamError ? err.statusCode || 400 : 500;
-      res.status(status).json({ error: err.message });
+      res.status(status).json({
+        error: err.message,
+        ...(err.blockers ? { blockers: err.blockers } : {}),
+      });
     }
   });
 

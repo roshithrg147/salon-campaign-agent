@@ -3,9 +3,10 @@
 
 /**
  * Phase 0 Meta WhatsApp Cloud API Template Setup CLI
- * Submits (or checks approval status of) the two templates required by salon-campaign-agent:
+ * Submits (or checks approval status of) the three templates required by salon-campaign-agent:
  *   1. Marketing Template: salon_promo_poster_v1 (IMAGE header + {{1}} name, {{2}} slogan + Quick Reply "I'm Interested")
  *   2. Utility Template:   salon_owner_digest_v1 (Daily 9 PM IST owner digest summary)
+ *   3. Utility Template:   salon_campaign_alert_v1 (Instant auto-pause circuit breaker alert)
  *
  * Usage:
  *   node scripts/setup-meta-templates.js --status
@@ -13,6 +14,7 @@
  */
 
 require("dotenv").config();
+const { parseMetaTemplateTtl } = require("../services/config");
 
 const GRAPH_VERSION = process.env.META_GRAPH_API_VERSION || "v21.0";
 const WABA_ID = process.env.WABA_ID;
@@ -21,8 +23,11 @@ const MARKETING_NAME = process.env.META_MARKETING_TEMPLATE_NAME || "salon_promo_
 const MARKETING_LOCALE = process.env.META_MARKETING_TEMPLATE_LOCALE || "en";
 const DIGEST_NAME = process.env.META_OWNER_DIGEST_TEMPLATE_NAME || "salon_owner_digest_v1";
 const DIGEST_LOCALE = process.env.META_OWNER_DIGEST_TEMPLATE_LOCALE || "en";
+const ALERT_NAME = process.env.META_ALERT_TEMPLATE_NAME || "salon_campaign_alert_v1";
+const ALERT_LOCALE = process.env.META_ALERT_TEMPLATE_LOCALE || "en";
 
-function buildMarketingTemplateSpec(sampleImageHandle) {
+function buildMarketingTemplateSpec(sampleImageHandle, options = {}) {
+  const { ttlSeconds = parseMetaTemplateTtl(process.env.META_TEMPLATE_TTL_SECONDS) } = options;
   const header = {
     type: "HEADER",
     format: "IMAGE",
@@ -31,7 +36,7 @@ function buildMarketingTemplateSpec(sampleImageHandle) {
     header.example = { header_handle: [sampleImageHandle] };
   }
 
-  return {
+  const spec = {
     name: MARKETING_NAME,
     category: "MARKETING",
     language: MARKETING_LOCALE,
@@ -59,6 +64,15 @@ function buildMarketingTemplateSpec(sampleImageHandle) {
       },
     ],
   };
+
+  if (ttlSeconds !== null && ttlSeconds !== undefined) {
+    const validatedTtl = parseMetaTemplateTtl(ttlSeconds);
+    if (validatedTtl !== null) {
+      spec.message_send_ttl_seconds = validatedTtl;
+    }
+  }
+
+  return spec;
 }
 
 function buildOwnerDigestTemplateSpec() {
@@ -72,6 +86,23 @@ function buildOwnerDigestTemplateSpec() {
         text: "Hello! Here is your daily WhatsApp salon campaign summary for {{1}}. Today we sent {{2}} campaign messages, with {{3}} confirmed delivered, {{4}} frequency capped by WhatsApp, and {{5}} warm customer leads generated. Your top performing poster today was {{6}}. The current campaign status is {{7}} in your control panel.",
         example: {
           body_text: [["2026-12-03", "30", "27", "2", "6", "Poster #2 (3 leads)", "ACTIVE"]],
+        },
+      },
+    ],
+  };
+}
+
+function buildAlertTemplateSpec() {
+  return {
+    name: ALERT_NAME,
+    category: "UTILITY",
+    language: ALERT_LOCALE,
+    components: [
+      {
+        type: "BODY",
+        text: "Campaign alert: {{1}} has been paused ({{2}}). Error code: {{3}}. Checked at {{4}}. Open your Salon Campaign Manager control panel to review.",
+        example: {
+          body_text: [["December Promo", "Circuit breaker: 3 STOP opt-outs today", "NONE", "2026-12-04 14:30 IST"]],
         },
       },
     ],
@@ -107,6 +138,7 @@ async function main() {
   const wantSubmit = args.includes("--submit");
   const handleIdx = args.indexOf("--sample-image-handle");
   const sampleImageHandle = handleIdx >= 0 ? args[handleIdx + 1] : null;
+  const configuredTtl = parseMetaTemplateTtl(process.env.META_TEMPLATE_TTL_SECONDS);
 
   if (!WABA_ID || !ACCESS_TOKEN) {
     console.error("Missing WABA_ID or ACCESS_TOKEN in environment. Set them in .env first.");
@@ -114,15 +146,29 @@ async function main() {
   }
 
   const existing = await listTemplates();
-  const relevant = existing.filter((t) => t.name === MARKETING_NAME || t.name === DIGEST_NAME);
+  const relevant = existing.filter(
+    (t) => t.name === MARKETING_NAME || t.name === DIGEST_NAME || t.name === ALERT_NAME
+  );
   console.log("Current Meta Templates:", JSON.stringify(relevant, null, 2));
+
+  const existingMarketing = existing.find((t) => t.name === MARKETING_NAME && t.language === MARKETING_LOCALE);
+  if (existingMarketing && configuredTtl !== null) {
+    console.warn(
+      `Warning: META_TEMPLATE_TTL_SECONDS=${configuredTtl} is set, but existing template '${MARKETING_NAME}' (${MARKETING_LOCALE}) cannot add/modify TTL in place. Submit a new versioned template name (e.g. META_MARKETING_TEMPLATE_NAME=${MARKETING_NAME}_v2) to apply message_send_ttl_seconds.`
+    );
+  }
 
   if (!wantSubmit) {
     console.log("\nDry-run status check complete. Pass --submit to submit missing templates.");
     return;
   }
 
-  for (const spec of [buildMarketingTemplateSpec(sampleImageHandle), buildOwnerDigestTemplateSpec()]) {
+  const specs = [
+    buildMarketingTemplateSpec(sampleImageHandle, { ttlSeconds: configuredTtl }),
+    buildOwnerDigestTemplateSpec(),
+    buildAlertTemplateSpec(),
+  ];
+  for (const spec of specs) {
     const already = existing.find((t) => t.name === spec.name && t.language === spec.language);
     if (already) {
       console.log(`Skipping ${spec.name} (${spec.language}): already exists with status=${already.status}`);
@@ -148,4 +194,5 @@ if (require.main === module) {
 module.exports = {
   buildMarketingTemplateSpec,
   buildOwnerDigestTemplateSpec,
+  buildAlertTemplateSpec,
 };

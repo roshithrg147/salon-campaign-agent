@@ -2,9 +2,15 @@
 
 const { maskPhone, logEvent } = require("./config");
 
-const FATAL_TEMPLATE_ERRORS = Object.freeze(new Set([190, 132000, 132001, 132015, 132016]));
+const FATAL_ACCOUNT_OUTAGE_ERRORS = Object.freeze(new Set([10, 190, 131031, 131042]));
+const FATAL_TEMPLATE_ERRORS = Object.freeze(
+  new Set([10, 190, 131031, 131042, 132000, 132001, 132015, 132016])
+);
 const FREQUENCY_CAP_ERROR = 131049;
 const REQUEST_TIMEOUT_MS = 8000;
+const HEALTH_CACHE_TTL_MS = 30_000;
+const HEALTH_REFRESH_COOLDOWN_MS = 5_000;
+const MAX_TEMPLATE_PAGES = 5;
 
 class TemplateParamError extends Error {
   constructor(message, fieldName) {
@@ -69,11 +75,52 @@ function normalizeRecipientForMeta(phoneE164) {
   return String(phoneE164 || "").replace(/[^\d]/g, "");
 }
 
+function normalizeAlertParam(rawText, maxLength, fallbackText) {
+  const normalized = String(rawText ?? "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .slice(0, maxLength)
+    .trim();
+  return normalized || fallbackText;
+}
+
+function findTemplateHealth(templatesList, targetName, targetLocale, missingStatus = "NOT_FOUND") {
+  const list = Array.isArray(templatesList) ? templatesList : [];
+  const match = list.find(
+    (item) =>
+      String(item?.name || "") === String(targetName || "") &&
+      String(item?.language || "") === String(targetLocale || "")
+  );
+  if (!match) {
+    return {
+      name: targetName,
+      language: targetLocale,
+      status: missingStatus,
+      category: null,
+      qualityScore: null,
+    };
+  }
+  return {
+    name: match.name || targetName,
+    language: match.language || targetLocale,
+    status: match.status || "UNKNOWN",
+    category: match.category || null,
+    qualityScore: match.quality_score?.score || null,
+  };
+}
+
 function createMetaApi(config, deps = {}) {
   const fetchImpl = deps.fetchImpl || global.fetch;
   const sleepImpl = deps.sleepImpl || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const nowFn = deps.nowFn || (() => Date.now());
   const apiVersion = config.metaGraphApiVersion || "v21.0";
   const baseUrl = `https://graph.facebook.com/${apiVersion}`;
+
+  let cachedHealth = null;
+  let cachedHealthAtMs = 0;
+  let lastHealthAttemptAtMs = 0;
+  let inFlightHealthPromise = null;
 
   async function uploadPosterMedia({ buffer, mimeType, filename = "poster.jpg" }) {
     const maxAttempts = 3;
@@ -126,9 +173,10 @@ function createMetaApi(config, deps = {}) {
     throw lastError;
   }
 
-  async function postMessages(requestBody, context = {}) {
+  async function postMessages(requestBody, context = {}, options = {}) {
+    const endpoint = options.endpointSuffix === "marketing_messages" ? "marketing_messages" : "messages";
     try {
-      const res = await fetchImpl(`${baseUrl}/${config.phoneNumberId}/messages`, {
+      const res = await fetchImpl(`${baseUrl}/${config.phoneNumberId}/${endpoint}`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${config.accessToken}`,
@@ -240,7 +288,229 @@ function createMetaApi(config, deps = {}) {
       },
     };
 
-    return postMessages(requestBody, { type: "marketing_template", templateName });
+    const useMmLite = config.metaMarketingApiMode === "mm_lite";
+    return postMessages(
+      requestBody,
+      { type: "marketing_template", templateName, mode: useMmLite ? "mm_lite" : "standard" },
+      { endpointSuffix: useMmLite ? "marketing_messages" : "messages" }
+    );
+  }
+
+  async function sendAlertTemplate({
+    to,
+    campaignName,
+    reason,
+    errorCode,
+    timeIst,
+    templateName = config.alertTemplateName || "salon_campaign_alert_v1",
+    locale = config.alertTemplateLocale || "en",
+  }) {
+    const bodyParams = [
+      sanitizeTemplateParam(normalizeAlertParam(campaignName, 60, "Campaign"), {
+        maxLength: 60,
+        fieldName: "alertCampaignName",
+      }),
+      sanitizeTemplateParam(normalizeAlertParam(reason, 60, "Auto-paused"), {
+        maxLength: 60,
+        fieldName: "alertReason",
+      }),
+      sanitizeTemplateParam(normalizeAlertParam(errorCode ?? "NONE", 30, "NONE"), {
+        maxLength: 30,
+        fieldName: "alertErrorCode",
+      }),
+      sanitizeTemplateParam(normalizeAlertParam(timeIst, 120, "IST"), {
+        maxLength: 120,
+        fieldName: "alertTimeIst",
+      }),
+    ].map((text) => ({ type: "text", text }));
+
+    const requestBody = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: normalizeRecipientForMeta(to),
+      type: "template",
+      template: {
+        name: templateName,
+        language: { code: locale },
+        components: [
+          {
+            type: "body",
+            parameters: bodyParams,
+          },
+        ],
+      },
+    };
+
+    return postMessages(requestBody, { type: "owner_alert_template", templateName });
+  }
+
+  async function fetchGraphJson(url) {
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.accessToken}`,
+      },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.error) {
+      const err = new Error(data?.error?.message || `HTTP ${res.status}`);
+      err.code = Number(data?.error?.code) || res.status || null;
+      throw err;
+    }
+    return data;
+  }
+
+  async function getMetaHealth({ forceRefresh = false } = {}) {
+    const now = nowFn();
+
+    if (forceRefresh && lastHealthAttemptAtMs > 0 && now - lastHealthAttemptAtMs < HEALTH_REFRESH_COOLDOWN_MS) {
+      if (cachedHealth) {
+        return { ...cachedHealth, cached: true, cooldownSkipped: true };
+      }
+    }
+
+    if (
+      !forceRefresh &&
+      cachedHealth &&
+      now - cachedHealthAtMs < (cachedHealth.graphReachable ? HEALTH_CACHE_TTL_MS : HEALTH_REFRESH_COOLDOWN_MS)
+    ) {
+      return { ...cachedHealth, cached: true, cooldownSkipped: false };
+    }
+
+    if (inFlightHealthPromise) {
+      return inFlightHealthPromise;
+    }
+
+    lastHealthAttemptAtMs = now;
+    const hasWabaId = Boolean(config.wabaId);
+
+    inFlightHealthPromise = (async () => {
+      const checkedAt = new Date(nowFn()).toISOString();
+      const missingStatus = hasWabaId ? "NOT_FOUND" : "UNKNOWN_NO_WABA_ID";
+      try {
+        const phoneUrl = `${baseUrl}/${config.phoneNumberId}?fields=id,verified_name,display_phone_number,quality_rating,messaging_limit_tier,status,name_status,health_status`;
+        const requests = [fetchGraphJson(phoneUrl)];
+        if (hasWabaId) {
+          const wabaUrl = `${baseUrl}/${config.wabaId}?fields=id,name,account_review_status,message_template_namespace,on_behalf_of_business_info`;
+          const tplUrl = `${baseUrl}/${config.wabaId}/message_templates?fields=name,language,status,category,quality_score&limit=100`;
+          requests.push(fetchGraphJson(wabaUrl), fetchGraphJson(tplUrl));
+        }
+
+        const [phoneData, wabaData, firstTplData] = await Promise.all(requests);
+        const templateList = Array.isArray(firstTplData?.data) ? [...firstTplData.data] : [];
+        const alertTplName = config.alertTemplateName || "salon_campaign_alert_v1";
+        const alertTplLocale = config.alertTemplateLocale || "en";
+
+        const allConfiguredFound = () =>
+          findTemplateHealth(templateList, config.marketingTemplateName, config.marketingTemplateLocale, "NOT_FOUND").status !== "NOT_FOUND" &&
+          findTemplateHealth(templateList, config.ownerDigestTemplateName, config.ownerDigestTemplateLocale, "NOT_FOUND").status !== "NOT_FOUND" &&
+          findTemplateHealth(templateList, alertTplName, alertTplLocale, "NOT_FOUND").status !== "NOT_FOUND";
+
+        let nextTplUrl = hasWabaId ? firstTplData?.paging?.next : null;
+        let tplPage = 1;
+        while (
+          typeof nextTplUrl === "string" &&
+          nextTplUrl.startsWith("https://") &&
+          tplPage < MAX_TEMPLATE_PAGES &&
+          !allConfiguredFound()
+        ) {
+          const pageData = await fetchGraphJson(nextTplUrl);
+          if (Array.isArray(pageData?.data)) {
+            templateList.push(...pageData.data);
+          }
+          nextTplUrl = pageData?.paging?.next || null;
+          tplPage += 1;
+        }
+
+        const snapshot = {
+          graphReachable: true,
+          graphError: null,
+          wabaIdConfigured: hasWabaId,
+          checkedAt,
+          cached: false,
+          cooldownSkipped: false,
+          phone: {
+            id: phoneData?.id || config.phoneNumberId,
+            displayPhoneNumber: phoneData?.display_phone_number || null,
+            verifiedName: phoneData?.verified_name || null,
+            qualityRating: phoneData?.quality_rating || "UNKNOWN",
+            messagingLimitTier: phoneData?.messaging_limit_tier || "UNKNOWN",
+            status: phoneData?.status || "UNKNOWN",
+            nameStatus: phoneData?.name_status || "UNKNOWN",
+            healthStatus: phoneData?.health_status?.can_send_message || "UNKNOWN",
+            healthEntities: Array.isArray(phoneData?.health_status?.entities) ? phoneData.health_status.entities : [],
+          },
+          waba: hasWabaId
+            ? {
+                id: wabaData?.id || config.wabaId,
+                name: wabaData?.name || null,
+                accountReviewStatus: wabaData?.account_review_status || "UNKNOWN",
+              }
+            : null,
+          templates: {
+            marketing: findTemplateHealth(
+              templateList,
+              config.marketingTemplateName,
+              config.marketingTemplateLocale,
+              missingStatus
+            ),
+            ownerDigest: findTemplateHealth(
+              templateList,
+              config.ownerDigestTemplateName,
+              config.ownerDigestTemplateLocale,
+              missingStatus
+            ),
+            alert: findTemplateHealth(
+              templateList,
+              alertTplName,
+              alertTplLocale,
+              missingStatus
+            ),
+          },
+        };
+
+        cachedHealth = snapshot;
+        cachedHealthAtMs = nowFn();
+        return snapshot;
+      } catch (err) {
+        const graphError = {
+          code: Number(err.code) || null,
+          message: String(err.message || "Meta Graph health check failed").slice(0, 300),
+        };
+        logEvent("warn", "meta_health_fetch_failed", {
+          errorCode: graphError.code,
+          error: graphError.message,
+        });
+        const failureSnapshot = {
+          graphReachable: false,
+          graphError,
+          wabaIdConfigured: hasWabaId,
+          checkedAt,
+          cached: false,
+          cooldownSkipped: false,
+          phone: null,
+          waba: null,
+          templates: {
+            marketing: findTemplateHealth([], config.marketingTemplateName, config.marketingTemplateLocale, "UNKNOWN"),
+            ownerDigest: findTemplateHealth([], config.ownerDigestTemplateName, config.ownerDigestTemplateLocale, "UNKNOWN"),
+            alert: findTemplateHealth(
+              [],
+              config.alertTemplateName || "salon_campaign_alert_v1",
+              config.alertTemplateLocale || "en",
+              "UNKNOWN"
+            ),
+          },
+        };
+        cachedHealth = failureSnapshot;
+        cachedHealthAtMs = nowFn();
+        return failureSnapshot;
+      } finally {
+        inFlightHealthPromise = null;
+      }
+    })();
+
+    return inFlightHealthPromise;
   }
 
   async function sendOwnerDigestTemplate({
@@ -293,13 +563,18 @@ function createMetaApi(config, deps = {}) {
     uploadPosterMedia,
     sendMarketingTemplate,
     sendOwnerDigestTemplate,
+    sendAlertTemplate,
     sendTextReply,
+    getMetaHealth,
   };
 }
 
 module.exports = {
+  FATAL_ACCOUNT_OUTAGE_ERRORS,
   FATAL_TEMPLATE_ERRORS,
   FREQUENCY_CAP_ERROR,
+  HEALTH_CACHE_TTL_MS,
+  HEALTH_REFRESH_COOLDOWN_MS,
   TemplateParamError,
   MetaMediaUploadError,
   sanitizeTemplateParam,

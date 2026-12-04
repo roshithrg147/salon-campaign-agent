@@ -1,23 +1,25 @@
 "use strict";
 
-const { getIstTodayIso, isWithinIstWindow, maskPhone, logEvent } = require("./config");
-const { sanitizeTemplateParam } = require("./meta-api");
+const { getIstDateParts, getIstTodayIso, isWithinIstWindow, maskPhone, logEvent } = require("./config");
+const { FATAL_ACCOUNT_OUTAGE_ERRORS, sanitizeTemplateParam } = require("./meta-api");
+const { normalizeIndianMobileE164 } = require("./sheets-sync");
 
 const MEDIA_REFRESH_MAX_AGE_MS = 25 * 24 * 60 * 60 * 1000; // Refresh before Meta's 30-day TTL
 const STALE_SENDING_MS = 5 * 60 * 1000; // Quarantine SENDING -> SENDING_UNKNOWN after 5 min
 const TEST_SEND_MAX_PER_HOUR = 10;
+const UNVERIFIED_GRAPH_CODES = Object.freeze(new Set(["GRAPH_API_UNREACHABLE", "NO_WABA_ID"]));
+const QUEUE_PREVIEW_LIMIT = 15;
 
 class CampaignLifecycleError extends Error {
-  constructor(message, statusCode = 400) {
+  constructor(message, statusCode = 400, blockers = null) {
     super(message);
     this.name = "CampaignLifecycleError";
     this.statusCode = statusCode;
+    if (blockers) this.blockers = blockers;
   }
 }
 
 function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
-  const testSendTimestamps = [];
-
   async function setCampaignStatus({ campaignId, status, pauseReason = null, queryable = db }) {
     const validStatuses = new Set(["DRAFT", "ACTIVE", "PAUSED", "COMPLETED", "ARCHIVED"]);
     if (!validStatuses.has(status)) {
@@ -28,6 +30,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       `UPDATE campaigns
        SET status = $3,
            pause_reason = $4,
+           pause_alert_sent_at = CASE WHEN $3 = 'ACTIVE' THEN NULL ELSE pause_alert_sent_at END,
            completed_at = CASE WHEN $3 = 'COMPLETED' THEN NOW() ELSE completed_at END,
            updated_at = NOW()
        WHERE salon_id = $1 AND id = $2
@@ -52,9 +55,94 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
     await db.query(
       `INSERT INTO campaign_events (salon_id, dedup_key, event_type, wamid, customer_phone, payload)
        VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (dedup_key) DO NOTHING`,
+       ON CONFLICT (salon_id, dedup_key) DO NOTHING`,
       [config.salonId, dedupKey, eventType, wamid, customerPhone, JSON.stringify(payload || {})]
     );
+  }
+
+  /**
+   * Non-circular automatic pause alerting (EXP-D / D5).
+   * - Atomic pause_alert_sent_at claim guarantees at most 1 alert per active pause cycle.
+   * - Account/billing outages [10,190,131031,131042] emit CRITICAL Cloud Logging only (never circular WhatsApp).
+   * - Other auto-pauses send salon_campaign_alert_v1 and release claim if sendAlertTemplate returns !ok or throws.
+   */
+  async function notifyOwnerOnPause({ campaignId, reason, errorCode = null, nowMs = Date.now() }) {
+    if (!campaignId) return { skipped: "NO_CAMPAIGN_ID" };
+    const claimRes = await db.query(
+      `UPDATE campaigns
+       SET pause_alert_sent_at = NOW()
+       WHERE salon_id = $1 AND id = $2 AND pause_alert_sent_at IS NULL
+       RETURNING id, name`,
+      [config.salonId, campaignId]
+    );
+    const claimed = claimRes.rows?.[0];
+    if (!claimed) {
+      return { skipped: "ALREADY_SENT" };
+    }
+
+    const codeNum = Number(errorCode) || null;
+    if (codeNum && FATAL_ACCOUNT_OUTAGE_ERRORS.has(codeNum)) {
+      logEvent("critical", "owner_alert_out_of_band_required", {
+        salonId: config.salonId,
+        campaignId,
+        campaignName: claimed.name,
+        errorCode: codeNum,
+        reason,
+      });
+      return { ok: true, mode: "critical_log_only", errorCode: codeNum };
+    }
+
+    if (!config.ownerWhatsappPhone) {
+      logEvent("warn", "owner_pause_alert_skipped_no_phone", {
+        salonId: config.salonId,
+        campaignId,
+        errorCode: codeNum,
+      });
+      return { skipped: "NO_OWNER_PHONE" };
+    }
+
+    async function releaseClaim() {
+      await db.query(
+        `UPDATE campaigns SET pause_alert_sent_at = NULL WHERE salon_id = $1 AND id = $2`,
+        [config.salonId, campaignId]
+      );
+    }
+
+    const parts = getIstDateParts(0, nowMs);
+    const timeIst = `${parts.iso} ${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")} IST`;
+    try {
+      const alertRes = await metaApi.sendAlertTemplate({
+        to: config.ownerWhatsappPhone,
+        campaignName: claimed.name,
+        reason,
+        errorCode: codeNum || "PAUSED",
+        timeIst,
+      });
+      if (!alertRes || !alertRes.ok) {
+        await releaseClaim();
+        logEvent("warn", "owner_pause_alert_failed", {
+          salonId: config.salonId,
+          campaignId,
+          errorCode: alertRes?.errorCode || null,
+          error: alertRes?.errorMessage || "Alert template send failed",
+        });
+        return { ok: false, errorCode: alertRes?.errorCode || null };
+      }
+      logEvent("info", "owner_pause_alert_sent", {
+        salonId: config.salonId,
+        campaignId,
+        wamid: alertRes.wamid,
+      });
+      return { ok: true, mode: "whatsapp_utility", wamid: alertRes.wamid };
+    } catch (err) {
+      await releaseClaim();
+      logEvent("warn", "owner_pause_alert_failed", {
+        salonId: config.salonId,
+        campaignId,
+        error: err.message,
+      });
+      return { ok: false, error: err.message };
+    }
   }
 
   /**
@@ -112,11 +200,222 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
     return { mediaId: uploaded.mediaId, refreshed: true };
   }
 
+  async function hasRecentDeliveryProof(sinceIso) {
+    const proofRes = await db.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM campaign_dispatches
+         WHERE salon_id = $1 AND created_at > $2 AND status IN ('DELIVERED', 'READ')
+         UNION ALL
+         SELECT 1 FROM campaign_test_sends
+         WHERE salon_id = $1 AND created_at > $2 AND status IN ('DELIVERED', 'READ')
+       ) AS cleared`,
+      [config.salonId, sinceIso]
+    );
+    return proofRes.rows?.[0]?.cleared === true;
+  }
+
   /**
-   * 1-Click Approve: validates all 4 posters + Meta 132018 slogans, uploads/verifies media_ids,
-   * locks creatives, and atomically transitions DRAFT -> ACTIVE.
+   * Fresh Postgres-backed account outage blocker check (EXP-A / D2).
+   * Clears ONLY when a newer send attempt (created_at > blocker.created_at) achieves DELIVERED or READ.
    */
-  async function approveCampaign(campaignId, nowMs = Date.now()) {
+  async function getObservedBlocker() {
+    const blockerRes = await db.query(
+      `SELECT source, id, status, meta_error_code, meta_error_detail, created_at
+       FROM (
+         SELECT 'dispatch' AS source, id, status, meta_error_code, meta_error_detail, created_at
+         FROM campaign_dispatches
+         WHERE salon_id = $1
+           AND status = 'FAILED'
+           AND meta_error_code IN (10, 190, 131031, 131042)
+           AND created_at > NOW() - INTERVAL '24 hours'
+         UNION ALL
+         SELECT 'test_send' AS source, id, status, meta_error_code, meta_error_detail, created_at
+         FROM campaign_test_sends
+         WHERE salon_id = $1
+           AND status = 'FAILED'
+           AND meta_error_code IN (10, 190, 131031, 131042)
+           AND created_at > NOW() - INTERVAL '24 hours'
+       ) blockers
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [config.salonId]
+    );
+    const blocker = blockerRes.rows?.[0];
+    if (!blocker) return null;
+
+    if (await hasRecentDeliveryProof(blocker.created_at)) {
+      return null;
+    }
+
+    return {
+      code: Number(blocker.meta_error_code),
+      detail: blocker.meta_error_detail || null,
+      source: blocker.source,
+      detectedAt: blocker.created_at,
+    };
+  }
+
+  /**
+   * Merge cached Meta Graph health with live Postgres observedBlocker and compute blockers + warnings.
+   */
+  async function getMetaHealth({ forceRefresh = false, nowMs = Date.now() } = {}) {
+    const [graph, observedBlocker] = await Promise.all([
+      typeof metaApi?.getMetaHealth === "function"
+        ? metaApi.getMetaHealth({ forceRefresh })
+        : Promise.resolve({
+            graphReachable: false,
+            graphError: { code: null, message: "Meta health inspection unavailable" },
+            wabaIdConfigured: Boolean(config.wabaId),
+            checkedAt: new Date().toISOString(),
+            cached: false,
+            cooldownSkipped: false,
+            phone: null,
+            waba: null,
+            templates: {
+              marketing: { name: config.marketingTemplateName, language: config.marketingTemplateLocale, status: "UNKNOWN" },
+              ownerDigest: { name: config.ownerDigestTemplateName, language: config.ownerDigestTemplateLocale, status: "UNKNOWN" },
+              alert: { name: config.alertTemplateName || "salon_campaign_alert_v1", language: config.alertTemplateLocale || "en", status: "UNKNOWN" },
+            },
+          }),
+      getObservedBlocker(),
+    ]);
+
+    const blockers = [];
+    const warnings = [];
+
+    if (observedBlocker) {
+      blockers.push({
+        code: `OBSERVED_${observedBlocker.code}`,
+        metaErrorCode: observedBlocker.code,
+        hard: true,
+        message:
+          observedBlocker.code === 131042
+            ? "Meta Business billing/eligibility error (131042) observed within 24h: configure payment in Meta Business Suite and verify a test message reaches DELIVERED."
+            : `Meta account blocker (Error ${observedBlocker.code}) observed within 24h: ${observedBlocker.detail || "check Meta credentials/permissions"}.`,
+      });
+    }
+
+    if (!graph.graphReachable) {
+      blockers.push({
+        code: "GRAPH_API_UNREACHABLE",
+        hard: false,
+        message: `Meta Graph API check failed: ${graph.graphError?.message || "Unreachable"}.`,
+      });
+    } else {
+      const phoneStatus = String(graph.phone?.status || "").toUpperCase();
+      if (phoneStatus && phoneStatus !== "CONNECTED") {
+        blockers.push({
+          code: `PHONE_STATUS_${phoneStatus}`,
+          hard: true,
+          message: `WhatsApp Phone status is ${phoneStatus} (expected CONNECTED).`,
+        });
+      }
+      if (graph.phone?.qualityRating === "RED") {
+        blockers.push({
+          code: "PHONE_QUALITY_RED",
+          hard: true,
+          message: "WhatsApp Phone quality rating is RED.",
+        });
+      } else if (graph.phone?.qualityRating === "YELLOW") {
+        warnings.push({
+          code: "PHONE_QUALITY_YELLOW",
+          message: "WhatsApp Phone quality rating is YELLOW.",
+        });
+      }
+
+      const phoneHealthStatus = String(graph.phone?.healthStatus || "").toUpperCase();
+      const phoneNameStatus = String(graph.phone?.nameStatus || "").toUpperCase();
+      const isLimitedHealth = phoneHealthStatus === "LIMITED";
+      const isUnapprovedName =
+        Boolean(phoneNameStatus) && phoneNameStatus !== "UNKNOWN" && phoneNameStatus !== "APPROVED";
+
+      if (phoneHealthStatus === "BLOCKED") {
+        blockers.push({
+          code: "PHONE_HEALTH_BLOCKED",
+          hard: true,
+          message: "WhatsApp Phone health_status is BLOCKED; Meta is currently rejecting sends from this number.",
+        });
+      } else if (isLimitedHealth || isUnapprovedName) {
+        const proofCutoffIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+        const hasProof = await hasRecentDeliveryProof(proofCutoffIso);
+        const detail = `Phone health=${phoneHealthStatus || "UNKNOWN"}, display name=${phoneNameStatus || "UNKNOWN"}`;
+        if (hasProof) {
+          warnings.push({
+            code: "PHONE_LIMITED_VERIFIED",
+            message: `${detail} — recent DELIVERED/READ proof verified within 24h.`,
+          });
+        } else {
+          blockers.push({
+            code: "PHONE_LIMITED_NO_DELIVERY_PROOF",
+            hard: true,
+            message: `${detail}; send a test preview and confirm DELIVERED status within 24h before approving.`,
+          });
+        }
+      }
+
+      if (!graph.wabaIdConfigured) {
+        blockers.push({
+          code: "NO_WABA_ID",
+          hard: false,
+          message: "WABA_ID is not configured; marketing template approval cannot be verified.",
+        });
+      } else {
+        const wabaStatus = String(graph.waba?.accountReviewStatus || "").toUpperCase();
+        if (wabaStatus && wabaStatus !== "APPROVED") {
+          blockers.push({
+            code: `WABA_REVIEW_${wabaStatus}`,
+            hard: true,
+            message: `WhatsApp Business Account review status is ${wabaStatus} (expected APPROVED).`,
+          });
+        }
+        const mktStatus = String(graph.templates?.marketing?.status || "").toUpperCase();
+        if (mktStatus !== "APPROVED") {
+          blockers.push({
+            code: `MARKETING_TEMPLATE_${mktStatus}`,
+            hard: true,
+            message: `Marketing template '${graph.templates?.marketing?.name}' (${graph.templates?.marketing?.language}) status is ${mktStatus}.`,
+          });
+        }
+        const digestStatus = String(graph.templates?.ownerDigest?.status || "").toUpperCase();
+        if (digestStatus && digestStatus !== "APPROVED") {
+          warnings.push({
+            code: `OWNER_DIGEST_TEMPLATE_${digestStatus}`,
+            message: `Owner digest template '${graph.templates?.ownerDigest?.name}' is ${digestStatus}.`,
+          });
+        }
+        const alertStatus = String(graph.templates?.alert?.status || "").toUpperCase();
+        if (alertStatus && alertStatus !== "APPROVED") {
+          warnings.push({
+            code: `ALERT_TEMPLATE_${alertStatus}`,
+            message: `Owner pause alert template '${graph.templates?.alert?.name}' is ${alertStatus}.`,
+          });
+        }
+      }
+    }
+
+    return {
+      ...graph,
+      marketingApiMode: config.metaMarketingApiMode || "standard",
+      observedBlocker,
+      blockers,
+      warnings,
+      readyToLaunch: blockers.length === 0,
+    };
+  }
+
+  /**
+   * 1-Click Approve: runs Pre-Flight Meta health gate (D8 fail-closed by default), validates all 4 posters
+   * + Meta 132018 slogans, uploads/verifies media_ids, and atomically transitions DRAFT -> ACTIVE.
+   */
+  async function approveCampaign(campaignId, optionsOrNowMs = Date.now()) {
+    const opts =
+      typeof optionsOrNowMs === "number"
+        ? { nowMs: optionsOrNowMs, forceApprove: false }
+        : {
+            nowMs: optionsOrNowMs?.nowMs ?? Date.now(),
+            forceApprove: Boolean(optionsOrNowMs?.forceApprove),
+          };
+
     const campRes = await db.query(
       `SELECT * FROM campaigns WHERE salon_id = $1 AND id = $2`,
       [config.salonId, campaignId]
@@ -128,6 +427,47 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
         `Campaign is ${campaign.status}; only DRAFT campaigns can be approved`,
         409
       );
+    }
+
+    const health = await getMetaHealth({ nowMs: opts.nowMs });
+    const hardBlockers = health.blockers.filter((b) => !UNVERIFIED_GRAPH_CODES.has(b.code));
+    const unverifiedBlockers = health.blockers.filter((b) => UNVERIFIED_GRAPH_CODES.has(b.code));
+    if (hardBlockers.length > 0) {
+      throw new CampaignLifecycleError(
+        hardBlockers.map((b) => b.message).join(" | "),
+        409,
+        health.blockers
+      );
+    }
+    if (unverifiedBlockers.length > 0 && !opts.forceApprove) {
+      throw new CampaignLifecycleError(
+        unverifiedBlockers.map((b) => b.message).join(" | "),
+        409,
+        health.blockers
+      );
+    }
+    if (unverifiedBlockers.length > 0 && opts.forceApprove) {
+      logEvent("warn", "campaign_approve_forced_unverified_graph", {
+        salonId: config.salonId,
+        campaignId,
+        unverifiedCodes: unverifiedBlockers.map((b) => b.code),
+      });
+    }
+
+    const cooldownCutoffIso = new Date(
+      opts.nowMs - Number(campaign.cooldown_days || 14) * 24 * 60 * 60 * 1000
+    ).toISOString();
+    const eligiblePreview = await fetchEligibleContacts(db, {
+      campaign,
+      cooldownCutoffIso,
+      limit: 1,
+    });
+    if (eligiblePreview.length === 0) {
+      const noEligibleMsg =
+        "No eligible consented contacts ready for dispatch; mark Campaign_Eligible = YES in Google Sheets and sync first.";
+      throw new CampaignLifecycleError(noEligibleMsg, 409, [
+        { code: "NO_ELIGIBLE_CONTACTS", hard: true, message: noEligibleMsg },
+      ]);
     }
 
     const postersRes = await db.query(
@@ -153,13 +493,17 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
         `UPDATE campaign_posters SET slogan = $3 WHERE salon_id = $1 AND id = $2`,
         [config.salonId, p.id, clean]
       );
-      await ensureFreshMediaId(p.id, nowMs);
+      await ensureFreshMediaId(p.id, opts.nowMs);
     }
 
     try {
       const updated = await db.query(
         `UPDATE campaigns
-         SET status = 'ACTIVE', approved_at = NOW(), pause_reason = NULL, updated_at = NOW()
+         SET status = 'ACTIVE',
+             approved_at = NOW(),
+             pause_reason = NULL,
+             pause_alert_sent_at = NULL,
+             updated_at = NOW()
          WHERE salon_id = $1 AND id = $2 AND status = 'DRAFT'
          RETURNING *`,
         [config.salonId, campaignId]
@@ -181,8 +525,8 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
   }
 
   /**
-   * Crash-safety stale reaper: rows stuck in SENDING > 5 min without wamid become SENDING_UNKNOWN.
-   * Never blindly retried! Reconciled automatically by webhook recipient_id or manually via Control Panel.
+   * Crash-safety stale reaper: rows stuck in SENDING > 5 min without wamid become SENDING_UNKNOWN
+   * across both campaign_dispatches and campaign_test_sends.
    */
   async function reapStaleSendingDispatches(nowMs = Date.now()) {
     const cutoffIso = new Date(nowMs - STALE_SENDING_MS).toISOString();
@@ -207,7 +551,29 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       });
       if (sheetsSync) await sheetsSync.enqueueSync(r.customer_phone);
     }
-    return rows.length;
+
+    const testRes = await db.query(
+      `UPDATE campaign_test_sends
+       SET status = 'SENDING_UNKNOWN',
+           meta_error_detail = COALESCE(meta_error_detail, 'Worker crashed or timed out before Meta ACK'),
+           updated_at = NOW()
+       WHERE salon_id = $1
+         AND status = 'SENDING'
+         AND wamid IS NULL
+         AND sending_started_at < $2
+       RETURNING id, recipient_phone`,
+      [config.salonId, cutoffIso]
+    );
+    const testRows = testRes.rows || [];
+    for (const tr of testRows) {
+      logEvent("warn", "test_send_quarantined_sending_unknown", {
+        salonId: config.salonId,
+        testSendId: tr.id,
+        maskedPhone: maskPhone(tr.recipient_phone),
+      });
+    }
+
+    return rows.length + testRows.length;
   }
 
   async function resolveUnknownDispatch({ dispatchId, note = "Verified manually by operator" }) {
@@ -230,6 +596,80 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
     }, { customerPhone: row.customer_phone });
     if (sheetsSync) await sheetsSync.enqueueSync(row.customer_phone);
     return row;
+  }
+
+  async function fetchEligibleContacts(queryable, { campaign, cooldownCutoffIso, limit }) {
+    const res = await queryable.query(
+      `SELECT c.phone_e164, c.display_name
+       FROM campaign_contacts c
+       WHERE c.salon_id = $1
+         AND c.eligibility_status = 'ELIGIBLE'
+         AND c.opted_out = FALSE
+         AND c.consent_recorded_at IS NOT NULL
+         AND ($2::boolean = FALSE OR c.sheet_eligible = TRUE)
+         AND (c.last_contacted_at IS NULL OR c.last_contacted_at < $3::timestamptz)
+         AND NOT EXISTS (
+           SELECT 1 FROM campaign_dispatches d
+           WHERE d.campaign_id = $4 AND d.customer_phone = c.phone_e164
+         )
+       ORDER BY c.last_contacted_at ASC NULLS FIRST, c.created_at ASC
+       LIMIT $5`,
+      [config.salonId, Boolean(campaign.pilot_mode), cooldownCutoffIso, campaign.id, limit]
+    );
+    return res.rows || [];
+  }
+
+  /**
+   * Read-only Next Dispatch Queue Preview (EXP-E / D6): next up to 15 eligible consented contacts + projected poster slots.
+   */
+  async function getNextDispatchPreview({ limit = QUEUE_PREVIEW_LIMIT, nowMs = Date.now() } = {}) {
+    const boundedLimit = Math.min(Math.max(Number(limit) || QUEUE_PREVIEW_LIMIT, 1), QUEUE_PREVIEW_LIMIT);
+    const campRes = await db.query(
+      `SELECT id, name, status, pilot_mode, cooldown_days, rotation_cursor
+       FROM campaigns
+       WHERE salon_id = $1 AND status IN ('ACTIVE','PAUSED','DRAFT')
+       ORDER BY CASE status WHEN 'ACTIVE' THEN 0 WHEN 'PAUSED' THEN 1 ELSE 2 END, updated_at DESC
+       LIMIT 1`,
+      [config.salonId]
+    );
+    const campaign = campRes.rows?.[0];
+    if (!campaign) {
+      return { campaignId: null, campaignName: null, campaignStatus: null, items: [] };
+    }
+
+    const postersRes = await db.query(
+      `SELECT id, slot_index, slogan FROM campaign_posters
+       WHERE salon_id = $1 AND campaign_id = $2
+       ORDER BY slot_index ASC`,
+      [config.salonId, campaign.id]
+    );
+    const posters = postersRes.rows || [];
+    const cooldownCutoffIso = new Date(
+      nowMs - Number(campaign.cooldown_days || 14) * 24 * 60 * 60 * 1000
+    ).toISOString();
+
+    const contacts = await fetchEligibleContacts(db, {
+      campaign,
+      cooldownCutoffIso,
+      limit: boundedLimit,
+    });
+    const baseCursor = Number(campaign.rotation_cursor || 0);
+    const items = contacts.map((contact, idx) => {
+      const projectedPoster = posters.length > 0 ? posters[(baseCursor + idx) % posters.length] : null;
+      return {
+        maskedPhone: maskPhone(contact.phone_e164),
+        displayName: contact.display_name || "Valued Guest",
+        posterSlot: projectedPoster ? projectedPoster.slot_index : null,
+        posterSlogan: projectedPoster ? projectedPoster.slogan : null,
+      };
+    });
+
+    return {
+      campaignId: campaign.id,
+      campaignName: campaign.name,
+      campaignStatus: campaign.status,
+      items,
+    };
   }
 
   /**
@@ -287,25 +727,12 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
         nowMs - campaign.cooldown_days * 24 * 60 * 60 * 1000
       ).toISOString();
 
-      const contactRes = await client.query(
-        `SELECT c.phone_e164, c.display_name
-         FROM campaign_contacts c
-         WHERE c.salon_id = $1
-           AND c.eligibility_status = 'ELIGIBLE'
-           AND c.opted_out = FALSE
-           AND c.consent_recorded_at IS NOT NULL
-           AND ($2::boolean = FALSE OR c.sheet_eligible = TRUE)
-           AND (c.last_contacted_at IS NULL OR c.last_contacted_at < $3::timestamptz)
-           AND NOT EXISTS (
-             SELECT 1 FROM campaign_dispatches d
-             WHERE d.campaign_id = $4 AND d.customer_phone = c.phone_e164
-           )
-         ORDER BY c.last_contacted_at ASC NULLS FIRST, c.created_at ASC
-         LIMIT 1`,
-        [config.salonId, Boolean(campaign.pilot_mode), cooldownCutoffIso, campaign.id]
-      );
-
-      const contact = contactRes.rows?.[0];
+      const eligibleContacts = await fetchEligibleContacts(client, {
+        campaign,
+        cooldownCutoffIso,
+        limit: 1,
+      });
+      const contact = eligibleContacts[0];
       if (!contact) {
         const inflightRes = await client.query(
           `SELECT COUNT(*)::int AS cnt FROM campaign_dispatches
@@ -370,16 +797,26 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       const fresh = await ensureFreshMediaId(poster.id, nowMs);
       mediaId = fresh.mediaId;
     } catch (err) {
+      const pauseReason = `Poster #${poster.slot_index} Meta media upload failed: ${err.message}`;
       await db.query(
         `UPDATE campaign_dispatches
-         SET status = 'FAILED', meta_error_code = $2, meta_error_detail = $3, updated_at = NOW()
-         WHERE id = $1`,
+         SET status = 'FAILED',
+             meta_error_code = COALESCE(meta_error_code, $2),
+             meta_error_detail = COALESCE(meta_error_detail, $3),
+             updated_at = NOW()
+         WHERE id = $1 AND status IN ('SENDING', 'SENDING_UNKNOWN')`,
         [dispatch.id, err.errorCode || null, `Media refresh failed: ${err.message}`.slice(0, 500)]
       );
       await setCampaignStatus({
         campaignId: campaign.id,
         status: "PAUSED",
-        pauseReason: `Poster #${poster.slot_index} Meta media upload failed: ${err.message}`,
+        pauseReason,
+      });
+      await notifyOwnerOnPause({
+        campaignId: campaign.id,
+        reason: pauseReason,
+        errorCode: err.errorCode || null,
+        nowMs,
       });
       await recordEvent("CIRCUIT_TRIP", `circuit:media:${dispatch.id}`, {
         reason: "MEDIA_UPLOAD_FAILED",
@@ -398,7 +835,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       await db.query(
         `UPDATE campaign_dispatches
          SET status = 'FAILED', meta_error_detail = 'OPTED_OUT_PRE_SEND', updated_at = NOW()
-         WHERE id = $1`,
+         WHERE id = $1 AND status IN ('SENDING', 'SENDING_UNKNOWN')`,
         [dispatch.id]
       );
       if (sheetsSync) await sheetsSync.enqueueSync(contact.phone_e164);
@@ -420,8 +857,8 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
     if (sendResult.ok) {
       await db.query(
         `UPDATE campaign_dispatches
-         SET status = 'ACCEPTED', wamid = $2, updated_at = NOW()
-         WHERE id = $1`,
+         SET status = 'ACCEPTED', wamid = COALESCE(wamid, $2), updated_at = NOW()
+         WHERE id = $1 AND status IN ('SENDING', 'SENDING_UNKNOWN')`,
         [dispatch.id, sendResult.wamid]
       );
       await db.query(
@@ -457,12 +894,15 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       };
     }
 
-    // Definitive Meta API error
+    // Definitive Meta API error (guarded against fast concurrent webhook terminal/delivered transitions)
     const nextStatus = sendResult.isFrequencyCap ? "CAPPED_131049" : "FAILED";
     await db.query(
       `UPDATE campaign_dispatches
-       SET status = $2, meta_error_code = $3, meta_error_detail = $4, updated_at = NOW()
-       WHERE id = $1`,
+       SET status = $2,
+           meta_error_code = COALESCE(meta_error_code, $3),
+           meta_error_detail = COALESCE(meta_error_detail, $4),
+           updated_at = NOW()
+       WHERE id = $1 AND status IN ('SENDING', 'SENDING_UNKNOWN')`,
       [dispatch.id, nextStatus, sendResult.errorCode, sendResult.errorMessage]
     );
     if (sheetsSync) await sheetsSync.enqueueSync(contact.phone_e164);
@@ -473,6 +913,12 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
         campaignId: campaign.id,
         status: "PAUSED",
         pauseReason: reason,
+      });
+      await notifyOwnerOnPause({
+        campaignId: campaign.id,
+        reason,
+        errorCode: sendResult.errorCode,
+        nowMs,
       });
       await recordEvent("CIRCUIT_TRIP", `circuit:meta:${dispatch.id}`, {
         errorCode: sendResult.errorCode,
@@ -491,64 +937,241 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
   }
 
   /**
-   * EXP-3: Send Test to Owner's Phone before 1-Click Approve.
-   * Never mutates campaign_dispatches or daily quota. Rate-limited to 10/hour.
+   * EXP-3 / EXP-B: Send Tracked Test to Owner or Custom Phone before 1-Click Approve.
+   * Never mutates campaign_dispatches or daily quota. Durable Postgres 10/hr quota + pre-POST 'SENDING'.
    */
-  async function sendTestToOwner({ campaignId, slotIndex = null, ownerPhone = config.ownerWhatsappPhone, nowMs = Date.now() }) {
-    if (!ownerPhone) {
+  async function sendTestToOwner({
+    campaignId,
+    slotIndex = null,
+    testPhone = null,
+    ownerPhone = config.ownerWhatsappPhone,
+    nowMs = Date.now(),
+  }) {
+    const rawTarget = testPhone !== null && testPhone !== undefined && String(testPhone).trim() !== ""
+      ? testPhone
+      : ownerPhone;
+    if (!rawTarget) {
       throw new CampaignLifecycleError("OWNER_WHATSAPP_PHONE is not configured", 400);
     }
 
-    const oneHourAgo = nowMs - 60 * 60 * 1000;
-    while (testSendTimestamps.length > 0 && testSendTimestamps[0] < oneHourAgo) {
-      testSendTimestamps.shift();
-    }
-    if (testSendTimestamps.length >= TEST_SEND_MAX_PER_HOUR) {
-      throw new CampaignLifecycleError("Test-send rate limit reached (max 10 per hour)", 429);
+    const phoneNorm = normalizeIndianMobileE164(rawTarget);
+    if (!phoneNorm.valid) {
+      throw new CampaignLifecycleError(
+        "Invalid test phone number (must be a valid 10-digit Indian mobile or E.164)",
+        400
+      );
     }
 
-    const params = [config.salonId, campaignId];
-    let sql = `SELECT id, slot_index, slogan FROM campaign_posters WHERE salon_id = $1 AND campaign_id = $2`;
-    if (slotIndex !== null && slotIndex !== undefined) {
-      sql += ` AND slot_index = $3`;
-      params.push(Number(slotIndex));
+    let parsedSlot = null;
+    if (slotIndex !== null && slotIndex !== undefined && String(slotIndex).trim() !== "") {
+      parsedSlot = Number(slotIndex);
+      if (!Number.isInteger(parsedSlot) || parsedSlot < 1 || parsedSlot > 4) {
+        throw new CampaignLifecycleError("slotIndex must be an integer between 1 and 4", 400);
+      }
     }
-    sql += ` ORDER BY slot_index ASC`;
 
-    const postersRes = await db.query(sql, params);
-    const posters = postersRes.rows || [];
-    if (posters.length === 0) {
-      throw new CampaignLifecycleError("No uploaded posters found for test-send", 400);
-    }
+    const prepared = await db.withSalonLock(config.salonId, async (client) => {
+      const params = [config.salonId, campaignId];
+      let sql = `SELECT id, slot_index, slogan FROM campaign_posters WHERE salon_id = $1 AND campaign_id = $2`;
+      if (parsedSlot !== null) {
+        sql += ` AND slot_index = $3`;
+        params.push(parsedSlot);
+      }
+      sql += ` ORDER BY slot_index ASC`;
+
+      const postersRes = await client.query(sql, params);
+      const posters = postersRes.rows || [];
+      if (posters.length === 0) {
+        throw new CampaignLifecycleError("No uploaded posters found for test-send", 400);
+      }
+
+      const items = posters.map((poster) => ({
+        poster,
+        cleanSlogan: sanitizeTemplateParam(poster.slogan, {
+          maxLength: 160,
+          fieldName: `Poster #${poster.slot_index} slogan`,
+        }),
+      }));
+
+      const oneHourAgoIso = new Date(nowMs - 60 * 60 * 1000).toISOString();
+      const quotaRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt FROM campaign_test_sends WHERE salon_id = $1 AND created_at > $2`,
+        [config.salonId, oneHourAgoIso]
+      );
+      const recentCount = Number(quotaRes.rows?.[0]?.cnt || 0);
+      if (recentCount + items.length > TEST_SEND_MAX_PER_HOUR) {
+        throw new CampaignLifecycleError(
+          `Test-send rate limit reached (max ${TEST_SEND_MAX_PER_HOUR} per hour; ${recentCount} used)`,
+          429
+        );
+      }
+      return items;
+    });
 
     const results = [];
-    for (const poster of posters) {
-      const cleanSlogan = sanitizeTemplateParam(poster.slogan, {
-        maxLength: 160,
-        fieldName: `Poster #${poster.slot_index} slogan`,
+    for (let i = 0; i < prepared.length; i += 1) {
+      const item = prepared[i];
+      const oneHourAgoIso = new Date(nowMs - 60 * 60 * 1000).toISOString();
+      const stagedItem = await db.withSalonLock(config.salonId, async (client) => {
+        const quotaRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM campaign_test_sends WHERE salon_id = $1 AND created_at > $2`,
+          [config.salonId, oneHourAgoIso]
+        );
+        const recentCount = Number(quotaRes.rows?.[0]?.cnt || 0);
+        if (recentCount >= TEST_SEND_MAX_PER_HOUR) {
+          throw new CampaignLifecycleError(
+            `Test-send rate limit reached (max ${TEST_SEND_MAX_PER_HOUR} per hour; ${recentCount} used)`,
+            429
+          );
+        }
+        const nowIso = new Date(nowMs).toISOString();
+        const insRes = await client.query(
+          `INSERT INTO campaign_test_sends (
+             salon_id, campaign_id, poster_id, slot_index, recipient_phone, status, sending_started_at, created_at, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, 'SENDING', $6, $6, $6)
+           RETURNING *`,
+          [config.salonId, campaignId, item.poster.id, item.poster.slot_index, phoneNorm.phoneE164, nowIso]
+        );
+        return {
+          ...item,
+          testSendId: insRes.rows?.[0]?.id || null,
+        };
       });
-      const { mediaId } = await ensureFreshMediaId(poster.id, nowMs);
+
+      let mediaId;
+      try {
+        const fresh = await ensureFreshMediaId(stagedItem.poster.id, nowMs);
+        mediaId = fresh.mediaId;
+      } catch (err) {
+        const detail = `Media upload failed: ${err.message}`.slice(0, 400);
+        if (stagedItem.testSendId) {
+          await db.query(
+            `UPDATE campaign_test_sends
+             SET status = 'FAILED',
+                 meta_error_code = COALESCE(meta_error_code, $2),
+                 meta_error_detail = COALESCE(meta_error_detail, $3),
+                 updated_at = NOW()
+             WHERE id = $1 AND status IN ('SENDING', 'SENDING_UNKNOWN')`,
+            [stagedItem.testSendId, err.errorCode || null, detail]
+          );
+        }
+        results.push({
+          id: stagedItem.testSendId,
+          slotIndex: stagedItem.poster.slot_index,
+          ok: false,
+          ambiguous: false,
+          status: "FAILED",
+          wamid: null,
+          errorCode: err.errorCode || null,
+          errorMessage: detail,
+        });
+        continue;
+      }
+
       const sendRes = await metaApi.sendMarketingTemplate({
-        to: ownerPhone,
+        to: phoneNorm.phoneE164,
         customerName: "Owner Preview",
-        slogan: cleanSlogan,
+        slogan: stagedItem.cleanSlogan,
         mediaId,
       });
-      testSendTimestamps.push(nowMs);
-      results.push({
-        slotIndex: poster.slot_index,
-        ok: sendRes.ok,
-        wamid: sendRes.wamid,
-        errorCode: sendRes.errorCode,
-        errorMessage: sendRes.errorMessage,
-      });
+
+      if (sendRes.ok) {
+        if (stagedItem.testSendId) {
+          await db.query(
+            `UPDATE campaign_test_sends
+             SET status = 'ACCEPTED', wamid = COALESCE(wamid, $2), updated_at = NOW()
+             WHERE id = $1 AND status IN ('SENDING', 'SENDING_UNKNOWN')`,
+            [stagedItem.testSendId, sendRes.wamid]
+          );
+        }
+        results.push({
+          id: stagedItem.testSendId,
+          slotIndex: stagedItem.poster.slot_index,
+          ok: true,
+          ambiguous: false,
+          status: "ACCEPTED",
+          wamid: sendRes.wamid,
+          errorCode: null,
+          errorMessage: null,
+        });
+      } else if (sendRes.ambiguousNetworkError) {
+        results.push({
+          id: stagedItem.testSendId,
+          slotIndex: stagedItem.poster.slot_index,
+          ok: false,
+          ambiguous: true,
+          status: "SENDING_UNKNOWN",
+          wamid: null,
+          errorCode: null,
+          errorMessage: sendRes.errorMessage,
+        });
+      } else {
+        const nextStatus = sendRes.isFrequencyCap ? "CAPPED_131049" : "FAILED";
+        if (stagedItem.testSendId) {
+          await db.query(
+            `UPDATE campaign_test_sends
+             SET status = $2,
+                 meta_error_code = COALESCE(meta_error_code, $3),
+                 meta_error_detail = COALESCE(meta_error_detail, $4),
+                 updated_at = NOW()
+             WHERE id = $1 AND status IN ('SENDING', 'SENDING_UNKNOWN')`,
+            [stagedItem.testSendId, nextStatus, sendRes.errorCode, sendRes.errorMessage]
+          );
+        }
+        results.push({
+          id: stagedItem.testSendId,
+          slotIndex: stagedItem.poster.slot_index,
+          ok: false,
+          ambiguous: false,
+          status: nextStatus,
+          wamid: null,
+          errorCode: sendRes.errorCode,
+          errorMessage: sendRes.errorMessage,
+        });
+
+        if (sendRes.isFatalTemplate) {
+          const activeRes = await db.query(
+            `SELECT id FROM campaigns WHERE salon_id = $1 AND status = 'ACTIVE' LIMIT 1`,
+            [config.salonId]
+          );
+          const activeCampaign = activeRes.rows?.[0];
+          if (activeCampaign) {
+            const reason = `Circuit breaker tripped on Meta error ${sendRes.errorCode}: ${sendRes.errorMessage}`;
+            await setCampaignStatus({
+              campaignId: activeCampaign.id,
+              status: "PAUSED",
+              pauseReason: reason,
+            });
+            await notifyOwnerOnPause({
+              campaignId: activeCampaign.id,
+              reason,
+              errorCode: sendRes.errorCode,
+              nowMs,
+            });
+            await recordEvent("CIRCUIT_TRIP", `circuit:test_sync:${stagedItem.testSendId || campaignId}`, {
+              campaignId: activeCampaign.id,
+              errorCode: sendRes.errorCode,
+              errorMessage: sendRes.errorMessage,
+            });
+          }
+          break;
+        }
+      }
     }
 
     await recordEvent("TEST_SEND", `test:${campaignId}:${nowMs}`, {
       campaignId,
+      maskedRecipient: maskPhone(phoneNorm.phoneE164),
       results,
     });
-    return { sent: results.filter((r) => r.ok).length, results };
+    return {
+      sent: results.filter((r) => r.ok).length,
+      failed: results.filter((r) => !r.ok && !r.ambiguous).length,
+      ambiguous: results.filter((r) => r.ambiguous).length,
+      maskedRecipient: maskPhone(phoneNorm.phoneE164),
+      results,
+    };
   }
 
   /**
@@ -643,12 +1266,16 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
   return {
     setCampaignStatus,
     ensureFreshMediaId,
+    getObservedBlocker,
+    getMetaHealth,
     approveCampaign,
     reapStaleSendingDispatches,
     resolveUnknownDispatch,
+    getNextDispatchPreview,
     runDispatchTick,
     sendTestToOwner,
     sendOwnerDigest,
+    notifyOwnerOnPause,
   };
 }
 
@@ -656,6 +1283,8 @@ module.exports = {
   MEDIA_REFRESH_MAX_AGE_MS,
   STALE_SENDING_MS,
   TEST_SEND_MAX_PER_HOUR,
+  UNVERIFIED_GRAPH_CODES,
+  QUEUE_PREVIEW_LIMIT,
   CampaignLifecycleError,
   createCampaignWorker,
 };

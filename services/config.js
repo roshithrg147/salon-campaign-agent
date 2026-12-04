@@ -7,12 +7,89 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const DAYS_OF_WEEK = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+const META_TEMPLATE_TTL_MIN = 43200; // 12 hours
+const META_TEMPLATE_TTL_MAX = 2592000; // 30 days
+
+const CLOUD_LOG_SEVERITY = Object.freeze({
+  critical: "CRITICAL",
+  error: "ERROR",
+  warn: "WARNING",
+  warning: "WARNING",
+  info: "INFO",
+  debug: "DEBUG",
+});
+
 class ConfigStartupError extends Error {
   constructor(missingKeys, message) {
     super(message || `Missing required environment variables: ${missingKeys.join(", ")}`);
     this.name = "ConfigStartupError";
     this.missingKeys = missingKeys;
   }
+}
+
+/**
+ * Parse and strictly validate an HTTP(S) origin string (E-D2 shared helper).
+ * Rejects empty values, malformed URLs, and non-http/https schemes such as "null", file:, javascript:.
+ */
+function parseHttpOrigin(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_) {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (parsed.origin === "null") return null;
+  return parsed.origin;
+}
+
+/**
+ * Parse comma-separated APP_ORIGIN into an immutable Set of normalized HTTP(S) origins.
+ */
+function parseAllowedOrigins(rawAppOrigin) {
+  const allowed = new Set();
+  const raw = String(rawAppOrigin || "").trim();
+  if (!raw) return allowed;
+
+  const tokens = raw.split(",").map((t) => t.trim()).filter(Boolean);
+  for (const token of tokens) {
+    const origin = parseHttpOrigin(token);
+    if (!origin) {
+      throw new ConfigStartupError(
+        ["APP_ORIGIN"],
+        `Invalid APP_ORIGIN entry (expected http:// or https:// origin): ${token}`
+      );
+    }
+    allowed.add(origin);
+  }
+  return allowed;
+}
+
+/**
+ * Validate optional Meta marketing template TTL in seconds (12h..30d).
+ */
+function parseMetaTemplateTtl(raw) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new ConfigStartupError(
+      ["META_TEMPLATE_TTL_SECONDS"],
+      `META_TEMPLATE_TTL_SECONDS must be an integer between ${META_TEMPLATE_TTL_MIN} and ${META_TEMPLATE_TTL_MAX} seconds`
+    );
+  }
+  const seconds = Number(trimmed);
+  if (seconds < META_TEMPLATE_TTL_MIN || seconds > META_TEMPLATE_TTL_MAX) {
+    throw new ConfigStartupError(
+      ["META_TEMPLATE_TTL_SECONDS"],
+      `META_TEMPLATE_TTL_SECONDS must be between ${META_TEMPLATE_TTL_MIN} and ${META_TEMPLATE_TTL_MAX} seconds (got ${seconds})`
+    );
+  }
+  return seconds;
 }
 
 const REQUIRED_ENV_VARS = Object.freeze([
@@ -80,16 +157,19 @@ function timingSafeStringEqual(a, b) {
 }
 
 function logEvent(level, event, fields = {}) {
+  const normalizedLevel = String(level || "info").toLowerCase();
+  const severity = CLOUD_LOG_SEVERITY[normalizedLevel] || "INFO";
   const entry = {
     ts: new Date().toISOString(),
-    level,
+    level: normalizedLevel,
+    severity,
     event,
     ...fields,
   };
   const line = JSON.stringify(entry);
-  if (level === "error") {
+  if (normalizedLevel === "critical" || normalizedLevel === "error") {
     console.error(line);
-  } else if (level === "warn") {
+  } else if (normalizedLevel === "warn" || normalizedLevel === "warning") {
     console.warn(line);
   } else {
     console.log(line);
@@ -100,6 +180,16 @@ function loadConfig(env = process.env, options = {}) {
   const { skipValidation = false } = options;
   const cronEnabled = env.CRON_ENABLED !== "false";
   const nodeEnv = env.NODE_ENV || "development";
+  const allowedOrigins = parseAllowedOrigins(env.APP_ORIGIN);
+  const metaMarketingApiMode = (env.META_MARKETING_API_MODE || "standard").trim().toLowerCase();
+  const metaTemplateTtlSeconds = parseMetaTemplateTtl(env.META_TEMPLATE_TTL_SECONDS);
+
+  if (metaMarketingApiMode !== "standard" && metaMarketingApiMode !== "mm_lite") {
+    throw new ConfigStartupError(
+      ["META_MARKETING_API_MODE"],
+      `META_MARKETING_API_MODE must be 'standard' or 'mm_lite' (got '${metaMarketingApiMode}')`
+    );
+  }
 
   if (!skipValidation) {
     const missing = REQUIRED_ENV_VARS.filter((key) => !env[key] || !String(env[key]).trim());
@@ -124,6 +214,7 @@ function loadConfig(env = process.env, options = {}) {
     salonId: (env.SALON_ID || "default").trim(),
     salonName: (env.SALON_NAME || "Salon Campaign Manager").trim(),
     appOrigin: (env.APP_ORIGIN || "").trim(),
+    allowedOrigins,
 
     adminUser: env.ADMIN_USER || "",
     adminPassword: env.ADMIN_PASSWORD || "",
@@ -133,6 +224,8 @@ function loadConfig(env = process.env, options = {}) {
     databaseUrl: env.DATABASE_URL || "",
 
     metaGraphApiVersion: (env.META_GRAPH_API_VERSION || "v21.0").trim(),
+    metaMarketingApiMode,
+    metaTemplateTtlSeconds,
     wabaId: (env.WABA_ID || "").trim(),
     phoneNumberId: (env.PHONE_NUMBER_ID || "").trim(),
     accessToken: (env.ACCESS_TOKEN || "").trim(),
@@ -143,6 +236,8 @@ function loadConfig(env = process.env, options = {}) {
     marketingTemplateLocale: (env.META_MARKETING_TEMPLATE_LOCALE || "en").trim(),
     ownerDigestTemplateName: (env.META_OWNER_DIGEST_TEMPLATE_NAME || "salon_owner_digest_v1").trim(),
     ownerDigestTemplateLocale: (env.META_OWNER_DIGEST_TEMPLATE_LOCALE || "en").trim(),
+    alertTemplateName: (env.META_ALERT_TEMPLATE_NAME || "salon_campaign_alert_v1").trim(),
+    alertTemplateLocale: (env.META_ALERT_TEMPLATE_LOCALE || "en").trim(),
 
     auraBookingPhone: String(env.AURA_BOOKING_PHONE || "").replace(/[^\d]/g, ""),
     auraBookingPrefill:
@@ -174,8 +269,13 @@ function loadConfig(env = process.env, options = {}) {
 
 module.exports = {
   IST_OFFSET_MS,
+  META_TEMPLATE_TTL_MIN,
+  META_TEMPLATE_TTL_MAX,
   REQUIRED_ENV_VARS,
   ConfigStartupError,
+  parseHttpOrigin,
+  parseAllowedOrigins,
+  parseMetaTemplateTtl,
   getIstDateParts,
   getIstTodayIso,
   getIstHour,

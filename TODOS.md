@@ -18,3 +18,8 @@ Items explicitly deferred during `/plan-ceo-review` (SELECTIVE EXPANSION) until 
 4. **Cross-service Aura booking conversion webhook attribution**
    - *Scope:* Match campaign `LEAD_GENERATED` phones against confirmed Aura bookings via an async read-only webhook/query without coupling runtime availability.
    - *Trigger:* After both Aura and Campaign Agent run live customer traffic simultaneously.
+
+5. **GCP Cloud Monitoring email alert policy for `CRITICAL` outage logs (`D7`)**
+   - *Scope:* Provision a Cloud Monitoring log-based metric + email notification channel matching `jsonPayload.event="owner_alert_out_of_band_required" AND severity="CRITICAL"` so Meta billing/auth outages (`10`, `190`, `131031`, `131042`) trigger out-of-band email alerts automatically without opening Control Panel.
+   - *Ready today:* `logEvent("critical", "owner_alert_out_of_band_required", ...)` emits structured Cloud Logging JSON with `"severity": "CRITICAL"` in `services/campaign-worker.js`.
+   - *Trigger:* After WABA `131042` billing is cleared and Pilot Salon #1 launches.

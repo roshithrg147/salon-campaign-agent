@@ -4,10 +4,12 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 
-const { loadConfig, ConfigStartupError, getIstTodayIso, isWithinIstWindow } = require("../services/config");
-const { sanitizeTemplateParam, TemplateParamError, createMetaApi } = require("../services/meta-api");
+const { loadConfig, ConfigStartupError, parseHttpOrigin, parseMetaTemplateTtl, getIstTodayIso, isWithinIstWindow } = require("../services/config");
+const { SCHEMA_SQL } = require("../services/db");
+const { sanitizeTemplateParam, TemplateParamError, MetaMediaUploadError, FATAL_TEMPLATE_ERRORS, createMetaApi } = require("../services/meta-api");
 const { validatePosterFile, InvalidPosterError, createSloganAI } = require("../services/slogan-ai");
-const { createCampaignWorker } = require("../services/campaign-worker");
+const { createCampaignWorker, CampaignLifecycleError } = require("../services/campaign-worker");
+const { buildMarketingTemplateSpec, buildAlertTemplateSpec } = require("../scripts/setup-meta-templates");
 const { createApp } = require("../app");
 
 const VALID_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
@@ -48,6 +50,7 @@ function createInMemoryDb() {
     posters: [],
     contacts: [],
     dispatches: [],
+    testSends: [],
     events: [],
     syncQueue: [],
   };
@@ -59,6 +62,38 @@ function createInMemoryDb() {
 
     if (s === "SELECT 1") return { rows: [{ ok: 1 }] };
 
+    // Claim pause alert timestamp atomically
+    if (s.startsWith("UPDATE campaigns SET pause_alert_sent_at = NOW() WHERE salon_id = $1 AND id = $2 AND pause_alert_sent_at IS NULL")) {
+      const c = state.campaigns.find((x) => x.salon_id === params[0] && x.id === params[1] && !x.pause_alert_sent_at);
+      if (!c) return { rows: [] };
+      c.pause_alert_sent_at = new Date().toISOString();
+      return { rows: [{ id: c.id, name: c.name }] };
+    }
+
+    // Release pause alert claim
+    if (s.startsWith("UPDATE campaigns SET pause_alert_sent_at = NULL WHERE salon_id = $1 AND id = $2")) {
+      const c = state.campaigns.find((x) => x.salon_id === params[0] && x.id === params[1]);
+      if (c) c.pause_alert_sent_at = null;
+      return { rows: [] };
+    }
+
+    // Approve campaign DRAFT -> ACTIVE (resets pause_alert_sent_at)
+    if (s.startsWith("UPDATE campaigns SET status = 'ACTIVE', approved_at = NOW()")) {
+      const c = state.campaigns.find((x) => x.salon_id === params[0] && x.id === params[1] && x.status === "DRAFT");
+      if (!c) return { rows: [] };
+      const existingActive = state.campaigns.find((x) => x.salon_id === params[0] && x.status === "ACTIVE" && x.id !== c.id);
+      if (existingActive) {
+        const err = new Error("duplicate active campaign");
+        err.code = "23505";
+        throw err;
+      }
+      c.status = "ACTIVE";
+      c.approved_at = new Date().toISOString();
+      c.pause_reason = null;
+      c.pause_alert_sent_at = null;
+      return { rows: [{ ...c }] };
+    }
+
     // Campaign status update
     if (s.startsWith("UPDATE campaigns SET status = $3")) {
       const [salonId, id, status, pauseReason] = params;
@@ -66,7 +101,61 @@ function createInMemoryDb() {
       if (!c) return { rows: [] };
       c.status = status;
       c.pause_reason = status === "PAUSED" ? pauseReason : null;
+      if (status === "ACTIVE") c.pause_alert_sent_at = null;
       return { rows: [{ ...c }] };
+    }
+
+    // Observed blocker 24h UNION ALL query
+    if (s.includes(") blockers ORDER BY created_at DESC LIMIT 1")) {
+      const salonId = params[0];
+      const outageCodes = new Set([10, 190, 131031, 131042]);
+      const cutoffMs = Date.now() - 24 * 3600 * 1000;
+      const rows = [
+        ...state.dispatches
+          .filter((d) => d.salon_id === salonId && d.status === "FAILED" && outageCodes.has(Number(d.meta_error_code)))
+          .map((d) => ({ source: "dispatch", id: d.id, status: d.status, meta_error_code: d.meta_error_code, meta_error_detail: d.meta_error_detail, created_at: d.created_at || new Date().toISOString() })),
+        ...state.testSends
+          .filter((t) => t.salon_id === salonId && t.status === "FAILED" && outageCodes.has(Number(t.meta_error_code)))
+          .map((t) => ({ source: "test_send", id: t.id, status: t.status, meta_error_code: t.meta_error_code, meta_error_detail: t.meta_error_detail, created_at: t.created_at || new Date().toISOString() })),
+      ]
+        .filter((r) => new Date(r.created_at).getTime() > cutoffMs)
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      return { rows: rows.slice(0, 1) };
+    }
+
+    // Observed blocker delivery proof check (DELIVERED or READ strictly after blocker.created_at)
+    if (s.includes("AS cleared") && s.includes("status IN ('DELIVERED', 'READ')")) {
+      const [salonId, blockerCreatedAt] = params;
+      const blockerMs = new Date(blockerCreatedAt).getTime();
+      const cleared =
+        state.dispatches.some(
+          (d) =>
+            d.salon_id === salonId &&
+            (d.status === "DELIVERED" || d.status === "READ") &&
+            new Date(d.created_at || 0).getTime() > blockerMs
+        ) ||
+        state.testSends.some(
+          (t) =>
+            t.salon_id === salonId &&
+            (t.status === "DELIVERED" || t.status === "READ") &&
+            new Date(t.created_at || 0).getTime() > blockerMs
+        );
+      return { rows: [{ cleared }] };
+    }
+
+    // Campaign by id (approveCampaign SELECT * FROM campaigns WHERE salon_id = $1 AND id = $2)
+    if (s.startsWith("SELECT * FROM campaigns WHERE salon_id = $1 AND id = $2")) {
+      const c = state.campaigns.find((x) => x.salon_id === params[0] && x.id === params[1]);
+      return { rows: c ? [{ ...c }] : [] };
+    }
+
+    // Active / draft campaign select for preview / health
+    if (s.includes("FROM campaigns WHERE salon_id = $1 AND status IN ('ACTIVE','PAUSED','DRAFT')")) {
+      const order = { ACTIVE: 0, PAUSED: 1, DRAFT: 2 };
+      const rows = state.campaigns
+        .filter((x) => x.salon_id === params[0] && x.status in order)
+        .sort((a, b) => order[a.status] - order[b.status]);
+      return { rows: rows.length ? [{ ...rows[0] }] : [] };
     }
 
     // Active campaign select
@@ -147,23 +236,31 @@ function createInMemoryDb() {
       return { rows: [{ ...existing }] };
     }
 
-    // Select 1 eligible consented contact
+    // Select eligible consented contacts (respects LIMIT $5 and ORDER BY last_contacted_at ASC NULLS FIRST)
     if (s.includes("FROM campaign_contacts c WHERE c.salon_id = $1")) {
-      const [salonId, pilotMode, cooldownCutoffIso, campaignId] = params;
+      const [salonId, pilotMode, cooldownCutoffIso, campaignId, limit = 1] = params;
       const cutoff = new Date(cooldownCutoffIso).getTime();
-      const eligible = state.contacts.find((c) => {
-        if (c.salon_id !== salonId) return false;
-        if (c.eligibility_status !== "ELIGIBLE") return false;
-        if (c.opted_out === true) return false;
-        if (!c.consent_recorded_at) return false;
-        if (pilotMode && !c.sheet_eligible) return false;
-        if (c.last_contacted_at && new Date(c.last_contacted_at).getTime() >= cutoff) return false;
-        if (state.dispatches.some((d) => d.campaign_id === campaignId && d.customer_phone === c.phone_e164)) {
-          return false;
-        }
-        return true;
-      });
-      return { rows: eligible ? [{ phone_e164: eligible.phone_e164, display_name: eligible.display_name }] : [] };
+      const eligible = state.contacts
+        .filter((c) => {
+          if (c.salon_id !== salonId) return false;
+          if (c.eligibility_status !== "ELIGIBLE") return false;
+          if (c.opted_out === true) return false;
+          if (!c.consent_recorded_at) return false;
+          if (pilotMode && !c.sheet_eligible) return false;
+          if (c.last_contacted_at && new Date(c.last_contacted_at).getTime() >= cutoff) return false;
+          if (state.dispatches.some((d) => d.campaign_id === campaignId && d.customer_phone === c.phone_e164)) {
+            return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const at = a.last_contacted_at ? new Date(a.last_contacted_at).getTime() : -1;
+          const bt = b.last_contacted_at ? new Date(b.last_contacted_at).getTime() : -1;
+          return at - bt;
+        })
+        .slice(0, Number(limit))
+        .map((c) => ({ phone_e164: c.phone_e164, display_name: c.display_name }));
+      return { rows: eligible };
     }
 
     // Inflight count
@@ -208,12 +305,21 @@ function createInMemoryDb() {
       return { rows: c ? [{ opted_out: c.opted_out }] : [] };
     }
 
-    // Update dispatch ACCEPTED
-    if (s.startsWith("UPDATE campaign_dispatches SET status = 'ACCEPTED', wamid = $2")) {
-      const d = state.dispatches.find((x) => x.id === params[0]);
+    // Update poster slogan during approve
+    if (s.startsWith("UPDATE campaign_posters SET slogan = $3 WHERE salon_id = $1 AND id = $2")) {
+      const p = state.posters.find((x) => x.salon_id === params[0] && x.id === params[1]);
+      if (p) p.slogan = params[2];
+      return { rows: [] };
+    }
+
+    // Update dispatch ACCEPTED (monotonic sender SQL guard)
+    if (s.startsWith("UPDATE campaign_dispatches SET status = 'ACCEPTED', wamid = COALESCE(wamid, $2)")) {
+      const d = state.dispatches.find(
+        (x) => x.id === params[0] && (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+      );
       if (d) {
         d.status = "ACCEPTED";
-        d.wamid = params[1];
+        d.wamid = d.wamid ?? params[1];
       }
       return { rows: d ? [d] : [] };
     }
@@ -227,7 +333,9 @@ function createInMemoryDb() {
 
     // Update dispatch OPTED_OUT_PRE_SEND
     if (s.includes("meta_error_detail = 'OPTED_OUT_PRE_SEND'")) {
-      const d = state.dispatches.find((x) => x.id === params[0]);
+      const d = state.dispatches.find(
+        (x) => x.id === params[0] && (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+      );
       if (d) {
         d.status = "FAILED";
         d.meta_error_detail = "OPTED_OUT_PRE_SEND";
@@ -235,18 +343,91 @@ function createInMemoryDb() {
       return { rows: [] };
     }
 
-    // Update dispatch FAILED/CAPPED
-    if (s.startsWith("UPDATE campaign_dispatches SET status = $2, meta_error_code = $3")) {
-      const d = state.dispatches.find((x) => x.id === params[0]);
+    // Update dispatch FAILED/CAPPED (monotonic sender SQL guard)
+    if (s.startsWith("UPDATE campaign_dispatches SET status = 'FAILED'") || s.startsWith("UPDATE campaign_dispatches SET status = $2")) {
+      const d = state.dispatches.find(
+        (x) => x.id === params[0] && (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+      );
       if (d) {
-        d.status = params[1];
-        d.meta_error_code = params[2];
-        d.meta_error_detail = params[3];
+        const isFixedFail = s.startsWith("UPDATE campaign_dispatches SET status = 'FAILED'");
+        d.status = isFixedFail ? "FAILED" : params[1];
+        const code = isFixedFail ? params[1] : params[2];
+        const detail = isFixedFail ? params[2] : params[3];
+        d.meta_error_code = d.meta_error_code ?? code;
+        d.meta_error_detail = d.meta_error_detail ?? detail;
       }
       return { rows: [] };
     }
 
-    // Stale SENDING reaper
+    // campaign_test_sends hourly quota count
+    if (s.startsWith("SELECT COUNT(*)::int AS cnt FROM campaign_test_sends")) {
+      const cutoffMs = new Date(params[1]).getTime();
+      const cnt = state.testSends.filter(
+        (t) => t.salon_id === params[0] && new Date(t.created_at).getTime() > cutoffMs
+      ).length;
+      return { rows: [{ cnt }] };
+    }
+
+    // campaign_test_sends pre-POST INSERT SENDING
+    if (s.startsWith("INSERT INTO campaign_test_sends")) {
+      const [salonId, campaignId, posterId, slotIndex, recipientPhone, nowIso] = params;
+      const row = {
+        id: `test_${state.testSends.length + 1}`,
+        salon_id: salonId,
+        campaign_id: campaignId,
+        poster_id: posterId,
+        slot_index: slotIndex,
+        recipient_phone: recipientPhone,
+        wamid: null,
+        status: "SENDING",
+        meta_error_code: null,
+        meta_error_detail: null,
+        sending_started_at: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      state.testSends.push(row);
+      return { rows: [{ ...row }] };
+    }
+
+    // campaign_test_sends ACCEPTED monotonic update
+    if (s.startsWith("UPDATE campaign_test_sends SET status = 'ACCEPTED', wamid = COALESCE(wamid, $2)")) {
+      const t = state.testSends.find(
+        (x) => x.id === params[0] && (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+      );
+      if (t) {
+        t.status = "ACCEPTED";
+        t.wamid = t.wamid ?? params[1];
+      }
+      return { rows: t ? [{ ...t }] : [] };
+    }
+
+    // campaign_test_sends FAILED/CAPPED monotonic update
+    if (s.startsWith("UPDATE campaign_test_sends SET status = 'FAILED'") || s.startsWith("UPDATE campaign_test_sends SET status = $2")) {
+      const t = state.testSends.find(
+        (x) => x.id === params[0] && (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+      );
+      if (t) {
+        const isFixedFail = s.startsWith("UPDATE campaign_test_sends SET status = 'FAILED'");
+        t.status = isFixedFail ? "FAILED" : params[1];
+        const code = isFixedFail ? params[1] : params[2];
+        const detail = isFixedFail ? params[2] : params[3];
+        t.meta_error_code = t.meta_error_code ?? code;
+        t.meta_error_detail = t.meta_error_detail ?? detail;
+      }
+      return { rows: [] };
+    }
+
+    // campaign_test_sends recent list
+    if (s.includes("FROM campaign_test_sends WHERE salon_id = $1 ORDER BY created_at DESC LIMIT 10")) {
+      const rows = state.testSends
+        .filter((t) => t.salon_id === params[0])
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+        .slice(0, 10);
+      return { rows: rows.map((r) => ({ ...r })) };
+    }
+
+    // Stale SENDING reaper (campaign_dispatches + campaign_test_sends)
     if (s.startsWith("UPDATE campaign_dispatches SET status = 'SENDING_UNKNOWN'")) {
       const [salonId, cutoffIso] = params;
       const cutoff = new Date(cutoffIso).getTime();
@@ -260,6 +441,24 @@ function createInMemoryDb() {
         ) {
           d.status = "SENDING_UNKNOWN";
           reaped.push({ id: d.id, customer_phone: d.customer_phone });
+        }
+      }
+      return { rows: reaped };
+    }
+
+    if (s.startsWith("UPDATE campaign_test_sends SET status = 'SENDING_UNKNOWN'")) {
+      const [salonId, cutoffIso] = params;
+      const cutoff = new Date(cutoffIso).getTime();
+      const reaped = [];
+      for (const t of state.testSends) {
+        if (
+          t.salon_id === salonId &&
+          t.status === "SENDING" &&
+          !t.wamid &&
+          new Date(t.sending_started_at).getTime() < cutoff
+        ) {
+          t.status = "SENDING_UNKNOWN";
+          reaped.push({ id: t.id, recipient_phone: t.recipient_phone });
         }
       }
       return { rows: reaped };
@@ -795,6 +994,501 @@ test("Express HTTP security: fail-closed HMAC, Cron Secret, Basic Auth, CSRF, an
     assert.equal(rGoodUpload.status, 201);
     const uploadedJson = await rGoodUpload.json();
     assert.equal(uploadedJson.poster.slogan, "Glow today!");
+  } finally {
+    server.close();
+  }
+});
+
+test("Multi-origin CSRF allowlist, template TTL/alert CLI, MM Lite endpoint toggle & Graph health caching", async () => {
+  assert.equal(parseHttpOrigin("https://a.run.app/path"), "https://a.run.app");
+  assert.equal(parseHttpOrigin("null"), null);
+  assert.equal(parseHttpOrigin("file:///etc/passwd"), null);
+  assert.equal(parseHttpOrigin("javascript:alert(1)"), null);
+  assert.equal(parseMetaTemplateTtl("86400"), 86400);
+  assert.throws(() => parseMetaTemplateTtl("43199"), ConfigStartupError);
+  assert.throws(() => parseMetaTemplateTtl("43200.5"), ConfigStartupError);
+  assert.throws(() => makeTestConfig({ APP_ORIGIN: "https://a.run.app,file:///x" }), ConfigStartupError);
+
+  const mktSpec = buildMarketingTemplateSpec("4::handle", { ttlSeconds: 86400 });
+  assert.equal(mktSpec.message_send_ttl_seconds, 86400);
+  const alertSpec = buildAlertTemplateSpec();
+  assert.equal(alertSpec.category, "UTILITY");
+  assert.equal(alertSpec.name, "salon_campaign_alert_v1");
+
+  for (const code of [10, 190, 131031, 131042, 132000, 132001, 132015, 132016]) {
+    assert.equal(FATAL_TEMPLATE_ERRORS.has(code), true);
+  }
+  assert.equal(FATAL_TEMPLATE_ERRORS.has(131026), false);
+
+  assert.match(SCHEMA_SQL, /idx_contacts_eligible/);
+
+  const urls = [];
+  let now = 100000;
+  const mmCfg = makeTestConfig({ META_MARKETING_API_MODE: "mm_lite", WABA_ID: "" });
+  const api = createMetaApi(mmCfg, {
+    nowFn: () => now,
+    fetchImpl: async (url) => {
+      urls.push(url);
+      if (url.includes(`/${mmCfg.phoneNumberId}?`)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: mmCfg.phoneNumberId,
+            status: "CONNECTED",
+            quality_rating: "GREEN",
+            name_status: "NON_EXISTS",
+            health_status: { can_send_message: "LIMITED" },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ messages: [{ id: "w_1" }] }) };
+    },
+  });
+
+  await api.sendMarketingTemplate({ to: "+919876543210", customerName: "Asha", slogan: "Glow", mediaId: "mid" });
+  await api.sendAlertTemplate({ to: "+919876543210", campaignName: "Dec Promo", reason: "3 STOPs", errorCode: "NONE", timeIst: "10:00 IST" });
+  assert.equal(urls[0].endsWith(`/${mmCfg.phoneNumberId}/marketing_messages`), true);
+  assert.equal(urls[1].endsWith(`/${mmCfg.phoneNumberId}/messages`), true);
+
+  const h1 = await api.getMetaHealth();
+  assert.equal(h1.graphReachable, true);
+  assert.equal(h1.wabaIdConfigured, false);
+  assert.equal(h1.phone.healthStatus, "LIMITED");
+  assert.equal(h1.phone.nameStatus, "NON_EXISTS");
+  assert.equal(h1.templates.marketing.status, "UNKNOWN_NO_WABA_ID");
+  const h2 = await api.getMetaHealth();
+  assert.equal(h2.cached, true);
+  const h3 = await api.getMetaHealth({ forceRefresh: true });
+  assert.equal(h3.cooldownSkipped, true);
+  now += 6000;
+  const h4 = await api.getMetaHealth({ forceRefresh: true });
+  assert.equal(h4.cached, false);
+
+  // D8: Template pagination follows paging.next when marketing/alert templates are past page 1
+  const pagedCfg = makeTestConfig({ WABA_ID: "waba_paged" });
+  const pagedApi = createMetaApi(pagedCfg, {
+    fetchImpl: async (url) => {
+      if (url.includes(`/${pagedCfg.phoneNumberId}?`)) {
+        return { ok: true, status: 200, json: async () => ({ id: pagedCfg.phoneNumberId, status: "CONNECTED", quality_rating: "GREEN" }) };
+      }
+      if (url.includes("/message_templates") && !url.includes("cursor=p2")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ name: pagedCfg.marketingTemplateName, language: "en", status: "APPROVED" }],
+            paging: { next: "https://graph.facebook.com/v21.0/waba_paged/message_templates?cursor=p2" },
+          }),
+        };
+      }
+      if (url.includes("cursor=p2")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { name: pagedCfg.ownerDigestTemplateName, language: "en", status: "APPROVED" },
+              { name: "salon_campaign_alert_v1", language: "en", status: "APPROVED" },
+            ],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ id: "waba_paged", account_review_status: "APPROVED" }) };
+    },
+  });
+  const pagedHealth = await pagedApi.getMetaHealth();
+  assert.equal(pagedHealth.templates.marketing.status, "APPROVED");
+  assert.equal(pagedHealth.templates.ownerDigest.status, "APPROVED");
+  assert.equal(pagedHealth.templates.alert.status, "APPROVED");
+});
+
+test("EXP-A: observedBlocker clears ONLY on newer DELIVERED/READ send + D8 fail-closed Approve gate", async () => {
+  const cfg = makeTestConfig({ WABA_ID: "waba_1" });
+  const db = createInMemoryDb();
+  const baseMs = Date.parse("2026-12-04T06:00:00Z");
+
+  db.state.campaigns.push({
+    id: "camp_1",
+    salon_id: "salon_test",
+    name: "Winter Offer",
+    status: "DRAFT",
+    daily_limit: 30,
+    cooldown_days: 14,
+    pilot_mode: true,
+    pause_alert_sent_at: new Date(baseMs - 1000).toISOString(),
+  });
+  for (let i = 1; i <= 4; i++) {
+    db.state.posters.push({
+      id: `p_${i}`,
+      salon_id: "salon_test",
+      campaign_id: "camp_1",
+      slot_index: i,
+      mime_type: "image/png",
+      image_bytes: VALID_PNG,
+      slogan: `Offer #${i}`,
+      meta_media_id: `media_${i}`,
+      media_uploaded_at: new Date(baseMs).toISOString(),
+    });
+  }
+  db.state.testSends.push({
+    id: "t_blocker",
+    salon_id: "salon_test",
+    campaign_id: "camp_1",
+    poster_id: "p_1",
+    slot_index: 1,
+    recipient_phone: "+919876543210",
+    status: "FAILED",
+    meta_error_code: 131042,
+    meta_error_detail: "Business eligibility payment issue",
+    created_at: new Date(baseMs - 5 * 60 * 1000).toISOString(),
+  });
+  // Synchronous ACCEPTED send after blocker must NOT clear 131042!
+  db.state.testSends.push({
+    id: "t_accepted",
+    salon_id: "salon_test",
+    campaign_id: "camp_1",
+    poster_id: "p_1",
+    slot_index: 1,
+    recipient_phone: "+919876543210",
+    status: "ACCEPTED",
+    created_at: new Date(baseMs - 3 * 60 * 1000).toISOString(),
+  });
+
+  let graphOk = true;
+  let phoneHealthOverride = {};
+  const worker = createCampaignWorker({
+    config: cfg,
+    db,
+    metaApi: {
+      getMetaHealth: async () => graphOk
+        ? {
+            graphReachable: true,
+            wabaIdConfigured: true,
+            phone: { status: "CONNECTED", qualityRating: "GREEN", ...phoneHealthOverride },
+            waba: { accountReviewStatus: "APPROVED" },
+            templates: {
+              marketing: { name: cfg.marketingTemplateName, language: "en", status: "APPROVED" },
+              ownerDigest: { name: cfg.ownerDigestTemplateName, language: "en", status: "APPROVED" },
+              alert: { name: cfg.alertTemplateName, language: "en", status: "APPROVED" },
+            },
+          }
+        : { graphReachable: false, graphError: { code: null, message: "timeout" }, wabaIdConfigured: true, templates: {} },
+    },
+  });
+
+  const b1 = await worker.getObservedBlocker();
+  assert.equal(b1.code, 131042);
+
+  // forceApprove CANNOT override confirmed 131042 billing blocker!
+  await assert.rejects(
+    () => worker.approveCampaign("camp_1", { forceApprove: true, nowMs: baseMs }),
+    (err) => err instanceof CampaignLifecycleError && err.statusCode === 409 && err.blockers.some((x) => x.code === "OBSERVED_131042")
+  );
+
+  // Newer DELIVERED send clears 131042
+  db.state.testSends.push({
+    id: "t_delivered",
+    salon_id: "salon_test",
+    campaign_id: "camp_1",
+    poster_id: "p_1",
+    slot_index: 1,
+    recipient_phone: "+919876543210",
+    status: "DELIVERED",
+    created_at: new Date(baseMs - 60 * 1000).toISOString(),
+  });
+  assert.equal(await worker.getObservedBlocker(), null);
+
+  // D1/D7: LIMITED / NON_EXISTS emits warning (not blocker) when 24h DELIVERED proof exists, and BLOCKED always fails
+  phoneHealthOverride = { healthStatus: "LIMITED", nameStatus: "NON_EXISTS" };
+  const hLimitedVerified = await worker.getMetaHealth({ nowMs: baseMs });
+  assert.equal(hLimitedVerified.readyToLaunch, true);
+  assert.equal(hLimitedVerified.warnings.some((w) => w.code === "PHONE_LIMITED_VERIFIED"), true);
+
+  // Without recent DELIVERED/READ proof (>24h ago), LIMITED / NON_EXISTS blocks Approve
+  db.state.testSends.find((t) => t.id === "t_delivered").created_at = new Date(baseMs - 30 * 3600 * 1000).toISOString();
+  const hLimitedBlocked = await worker.getMetaHealth({ nowMs: baseMs });
+  assert.equal(hLimitedBlocked.readyToLaunch, false);
+  assert.equal(hLimitedBlocked.blockers.some((b) => b.code === "PHONE_LIMITED_NO_DELIVERY_PROOF"), true);
+  db.state.testSends.find((t) => t.id === "t_delivered").created_at = new Date(baseMs - 60 * 1000).toISOString();
+
+  phoneHealthOverride = { healthStatus: "BLOCKED", nameStatus: "APPROVED" };
+  const hPhoneBlocked = await worker.getMetaHealth({ nowMs: baseMs });
+  assert.equal(hPhoneBlocked.blockers.some((b) => b.code === "PHONE_HEALTH_BLOCKED"), true);
+  phoneHealthOverride = {};
+
+  // D2: Approve blocks with 409 NO_ELIGIBLE_CONTACTS when 0 eligible contacts exist
+  await assert.rejects(
+    () => worker.approveCampaign("camp_1", { forceApprove: false, nowMs: baseMs }),
+    (err) => err instanceof CampaignLifecycleError && err.statusCode === 409 && err.blockers.some((x) => x.code === "NO_ELIGIBLE_CONTACTS")
+  );
+  db.state.contacts.push({
+    salon_id: "salon_test",
+    phone_e164: "+919800000099",
+    display_name: "Pilot Guest",
+    eligibility_status: "ELIGIBLE",
+    sheet_eligible: true,
+    consent_recorded_at: "2026-11-01T00:00:00Z",
+    opted_out: false,
+    last_contacted_at: null,
+  });
+
+  // D8: Graph outage fails closed by default, allowed with forceApprove: true
+  graphOk = false;
+  await assert.rejects(
+    () => worker.approveCampaign("camp_1", { forceApprove: false, nowMs: baseMs }),
+    (err) => err instanceof CampaignLifecycleError && err.statusCode === 409 && err.blockers.some((x) => x.code === "GRAPH_API_UNREACHABLE")
+  );
+
+  const activeCamp = await worker.approveCampaign("camp_1", { forceApprove: true, nowMs: baseMs });
+  assert.equal(activeCamp.status, "ACTIVE");
+  assert.equal(activeCamp.pause_alert_sent_at, null);
+});
+
+test("EXP-B/D/E: tracked test-send DB 10/hr quota, sender monotonicity, test reaper, alert claim release & queue preview", async () => {
+  const cfg = makeTestConfig();
+  const db = createInMemoryDb();
+  const nowMs = Date.parse("2026-12-04T06:00:00Z");
+
+  db.state.campaigns.push({
+    id: "camp_1",
+    salon_id: "salon_test",
+    name: "Test & Alert",
+    status: "ACTIVE",
+    daily_limit: 30,
+    cooldown_days: 14,
+    pilot_mode: true,
+    send_start_hour: 10,
+    send_end_hour: 19,
+    rotation_cursor: 1,
+    pause_alert_sent_at: null,
+  });
+  db.state.posters.push(
+    { id: "p_1", salon_id: "salon_test", campaign_id: "camp_1", slot_index: 1, mime_type: "image/png", image_bytes: VALID_PNG, slogan: "S1", meta_media_id: "m1", media_uploaded_at: new Date(nowMs).toISOString() },
+    { id: "p_2", salon_id: "salon_test", campaign_id: "camp_1", slot_index: 2, mime_type: "image/png", image_bytes: VALID_PNG, slogan: "S2", meta_media_id: "m2", media_uploaded_at: new Date(nowMs).toISOString() }
+  );
+  db.state.contacts.push(
+    { salon_id: "salon_test", phone_e164: "+919800000010", display_name: "G1", eligibility_status: "ELIGIBLE", sheet_eligible: true, consent_recorded_at: "2026-11-01T00:00:00Z", opted_out: false, last_contacted_at: null },
+    { salon_id: "salon_test", phone_e164: "+919800000011", display_name: "G2", eligibility_status: "ELIGIBLE", sheet_eligible: true, consent_recorded_at: "2026-11-01T00:00:00Z", opted_out: false, last_contacted_at: null }
+  );
+
+  let failAlert = true;
+  let alertCalls = 0;
+  let simulateFastWebhookOnTest = false;
+  let simulateFastWebhookOnDispatch = false;
+
+  const metaApi = {
+    uploadPosterMedia: async () => {
+      throw new MetaMediaUploadError("bad image", 400, 100);
+    },
+    sendMarketingTemplate: async ({ to }) => {
+      if (simulateFastWebhookOnTest) {
+        const lastTest = db.state.testSends[db.state.testSends.length - 1];
+        lastTest.status = "DELIVERED";
+        lastTest.wamid = "w_fast_wh_test";
+      }
+      if (simulateFastWebhookOnDispatch) {
+        const lastDisp = db.state.dispatches[db.state.dispatches.length - 1];
+        lastDisp.status = "DELIVERED";
+        lastDisp.wamid = "w_fast_wh_disp";
+      }
+      return { ok: true, wamid: `w_${to}` };
+    },
+    sendAlertTemplate: async () => {
+      alertCalls++;
+      return failAlert ? { ok: false, errorCode: 500, errorMessage: "transient" } : { ok: true, wamid: "w_alert" };
+    },
+  };
+  const worker = createCampaignWorker({ config: cfg, db, metaApi, sheetsSync: { enqueueSync: async () => {} } });
+
+  // Validation guards + preview
+  await assert.rejects(() => worker.sendTestToOwner({ campaignId: "camp_1", slotIndex: "abc", nowMs }), { statusCode: 400 });
+  await assert.rejects(() => worker.sendTestToOwner({ campaignId: "camp_1", testPhone: "123", nowMs }), { statusCode: 400 });
+
+  const preview = await worker.getNextDispatchPreview({ nowMs });
+  assert.equal(preview.items.length, 2);
+  assert.equal(preview.items[0].posterSlot, 2); // rotation_cursor=1 -> poster #2
+  assert.equal(preview.items[1].posterSlot, 1);
+  assert.match(preview.items[0].maskedPhone, /^\+91\*{4,}0010$/);
+
+  // Fast webhook updating test_send & dispatch to DELIVERED before sender's post-POST UPDATE is NEVER overwritten!
+  simulateFastWebhookOnTest = true;
+  await worker.sendTestToOwner({ campaignId: "camp_1", slotIndex: 1, testPhone: "9876543219", nowMs });
+  assert.equal(db.state.testSends[0].status, "DELIVERED");
+  assert.equal(db.state.testSends[0].wamid, "w_fast_wh_test");
+  simulateFastWebhookOnTest = false;
+
+  simulateFastWebhookOnDispatch = true;
+  await worker.runDispatchTick({ nowMs, ignoreWindow: true });
+  assert.equal(db.state.dispatches[0].status, "DELIVERED");
+  assert.equal(db.state.dispatches[0].wamid, "w_fast_wh_disp");
+  simulateFastWebhookOnDispatch = false;
+
+  // Media upload error on test poster is rescued per poster without throwing 500
+  db.state.posters.push({ id: "p_bad", salon_id: "salon_test", campaign_id: "camp_1", slot_index: 3, mime_type: "image/png", image_bytes: VALID_PNG, slogan: "Bad", meta_media_id: null, media_uploaded_at: null });
+  const badRes = await worker.sendTestToOwner({ campaignId: "camp_1", slotIndex: 3, nowMs });
+  assert.equal(badRes.failed, 1);
+  assert.equal(db.state.testSends[db.state.testSends.length - 1].status, "FAILED");
+
+  // Concurrency 10/hr DB quota
+  for (let i = 0; i < 8; i++) {
+    db.state.testSends.push({ id: `q_${i}`, salon_id: "salon_test", campaign_id: "camp_1", poster_id: "p_1", slot_index: 1, recipient_phone: "+919876543210", status: "ACCEPTED", created_at: new Date(nowMs - 1000).toISOString() });
+  }
+  await assert.rejects(
+    () => worker.sendTestToOwner({ campaignId: "camp_1", slotIndex: 1, nowMs }),
+    (err) => err instanceof CampaignLifecycleError && err.statusCode === 429
+  );
+
+  // Stale reaper quarantines stale SENDING row in campaign_test_sends
+  db.state.testSends.push({ id: "t_stale", salon_id: "salon_test", campaign_id: "camp_1", poster_id: "p_1", slot_index: 1, recipient_phone: "+919876543210", status: "SENDING", wamid: null, sending_started_at: new Date(nowMs - 10 * 60 * 1000).toISOString(), created_at: new Date(nowMs - 10 * 60 * 1000).toISOString() });
+  const reaped = await worker.reapStaleSendingDispatches(nowMs);
+  assert.equal(reaped, 1);
+  assert.equal(db.state.testSends.find((t) => t.id === "t_stale").status, "SENDING_UNKNOWN");
+
+  // notifyOwnerOnPause: !alertRes.ok releases claim, retry succeeds, duplicate skipped, 131042 logs critical only
+  const al1 = await worker.notifyOwnerOnPause({ campaignId: "camp_1", reason: "3 STOPs", nowMs });
+  assert.equal(al1.ok, false);
+  assert.equal(db.state.campaigns[0].pause_alert_sent_at, null);
+  failAlert = false;
+  const al2 = await worker.notifyOwnerOnPause({ campaignId: "camp_1", reason: "3 STOPs", nowMs });
+  assert.equal(al2.ok, true);
+  assert.equal(al2.mode, "whatsapp_utility");
+  const alDup = await worker.notifyOwnerOnPause({ campaignId: "camp_1", reason: "3 STOPs", nowMs });
+  assert.equal(alDup.skipped, "ALREADY_SENT");
+
+  // After resume reset, billing outage emits critical log without WhatsApp call
+  await worker.setCampaignStatus({ campaignId: "camp_1", status: "ACTIVE" });
+  const callsBeforeOutage = alertCalls;
+  const alOutage = await worker.notifyOwnerOnPause({ campaignId: "camp_1", reason: "Billing", errorCode: 131042, nowMs });
+  assert.equal(alOutage.mode, "critical_log_only");
+  assert.equal(alertCalls, callsBeforeOutage);
+});
+
+test("D6 & D3: test-send stages 1 SENDING row at a time and pauses ACTIVE campaign + aborts batch on sync fatal error", async () => {
+  const cfg = makeTestConfig();
+  const db = createInMemoryDb();
+  const nowMs = Date.parse("2026-12-04T06:00:00Z");
+
+  db.state.campaigns.push({
+    id: "camp_1",
+    salon_id: "salon_test",
+    name: "Multi Test",
+    status: "ACTIVE",
+    daily_limit: 30,
+    cooldown_days: 14,
+    pilot_mode: true,
+    pause_alert_sent_at: null,
+  });
+  db.state.posters.push(
+    { id: "p_1", salon_id: "salon_test", campaign_id: "camp_1", slot_index: 1, mime_type: "image/png", image_bytes: VALID_PNG, slogan: "S1", meta_media_id: "m1", media_uploaded_at: new Date(nowMs).toISOString() },
+    { id: "p_2", salon_id: "salon_test", campaign_id: "camp_1", slot_index: 2, mime_type: "image/png", image_bytes: VALID_PNG, slogan: "S2", meta_media_id: "m2", media_uploaded_at: new Date(nowMs).toISOString() },
+    { id: "p_3", salon_id: "salon_test", campaign_id: "camp_1", slot_index: 3, mime_type: "image/png", image_bytes: VALID_PNG, slogan: "S3", meta_media_id: "m3", media_uploaded_at: new Date(nowMs).toISOString() }
+  );
+
+  let sendCount = 0;
+  let maxConcurrentNullWamidSending = 0;
+  const worker = createCampaignWorker({
+    config: cfg,
+    db,
+    metaApi: {
+      sendMarketingTemplate: async () => {
+        sendCount += 1;
+        const openSending = db.state.testSends.filter(
+          (t) => t.recipient_phone === "+919876500077" && t.wamid === null && (t.status === "SENDING" || t.status === "SENDING_UNKNOWN")
+        );
+        maxConcurrentNullWamidSending = Math.max(maxConcurrentNullWamidSending, openSending.length);
+        if (sendCount === 2) {
+          return { ok: false, errorCode: 190, errorMessage: "Invalid OAuth access token", isFatalTemplate: true };
+        }
+        return { ok: true, wamid: `w_slot_${sendCount}` };
+      },
+      sendAlertTemplate: async () => ({ ok: true, wamid: "w_alert" }),
+    },
+  });
+
+  const out = await worker.sendTestToOwner({ campaignId: "camp_1", testPhone: "9876500077", nowMs });
+  assert.equal(maxConcurrentNullWamidSending, 1); // D6: never >1 wamid=NULL SENDING row at once
+  assert.equal(sendCount, 2); // D3: aborted after slot 2 fatal error (slot 3 never sent)
+  assert.equal(out.sent, 1);
+  assert.equal(out.failed, 1);
+  assert.equal(db.state.campaigns[0].status, "PAUSED");
+  assert.match(db.state.campaigns[0].pause_reason, /190/);
+});
+
+test("HTTP dual APP_ORIGIN CSRF, GET /api/meta/health, approve 409 blockers, and test-send slotIndex validation", async () => {
+  const config = makeTestConfig({
+    NODE_ENV: "production",
+    ADMIN_PASSWORD: "super-secret-password-123",
+    APP_ORIGIN: "https://one.run.app, https://two.run.app/",
+  });
+  const db = createInMemoryDb();
+  db.state.campaigns.push({ id: "c1", salon_id: "salon_test", name: "Draft", status: "DRAFT", daily_limit: 30, cooldown_days: 14, pilot_mode: true });
+  db.state.testSends.push({ id: "t1", salon_id: "salon_test", campaign_id: "c1", slot_index: 1, recipient_phone: "+919876543210", status: "DELIVERED", created_at: new Date().toISOString() });
+
+  let refreshArg = null;
+  const app = createApp({
+    config,
+    db,
+    sloganAi: { draftSlogan: async () => ({ slogan: "Glow", provider: "gemini" }) },
+    sheetsSync: { getHealthStatus: () => ({ lastSyncAt: null, lastSyncError: null }), flushQueue: async () => ({ flushed: 0 }) },
+    campaignWorker: {
+      runDispatchTick: async () => ({ skipped: "NO_ACTIVE_CAMPAIGN" }),
+      getMetaHealth: async ({ forceRefresh }) => {
+        refreshArg = forceRefresh;
+        return { graphReachable: true, blockers: [], warnings: [], readyToLaunch: true };
+      },
+      getNextDispatchPreview: async () => ({ campaignId: "c1", campaignName: "Draft", campaignStatus: "DRAFT", items: [] }),
+      approveCampaign: async () => {
+        throw new CampaignLifecycleError("Billing hold", 409, [{ code: "OBSERVED_131042", message: "Billing issue" }]);
+      },
+      sendTestToOwner: async () => ({ sent: 1, failed: 0, ambiguous: 0, results: [] }),
+    },
+    webhookHandler: { handleWebhookPayload: async () => ({ statuses: [], messages: [] }) },
+  });
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const basicAuth = "Basic " + Buffer.from("admin:super-secret-password-123").toString("base64");
+  const httpsHeaders = { Authorization: basicAuth, "X-Forwarded-Proto": "https", "X-Requested-With": "fetch" };
+
+  try {
+    // Reject wrong / file / null Origin
+    assert.equal((await fetch(`${base}/api/campaigns/c1/test-send`, { method: "POST", headers: { ...httpsHeaders, Origin: "https://evil.com" } })).status, 403);
+    assert.equal((await fetch(`${base}/api/campaigns/c1/test-send`, { method: "POST", headers: { ...httpsHeaders, Origin: "file:///etc/passwd" } })).status, 403);
+    assert.equal((await fetch(`${base}/api/campaigns/c1/test-send`, { method: "POST", headers: { ...httpsHeaders, Origin: "null" } })).status, 403);
+
+    // Allow both configured origins + reject bad slotIndex (400)
+    const rBadSlot = await fetch(`${base}/api/campaigns/c1/test-send`, {
+      method: "POST",
+      headers: { ...httpsHeaders, Origin: "https://two.run.app", "Content-Type": "application/json" },
+      body: JSON.stringify({ slotIndex: "abc" }),
+    });
+    assert.equal(rBadSlot.status, 400);
+
+    // /api/meta/health?refresh=1
+    const rHealth = await fetch(`${base}/api/meta/health?refresh=1`, { headers: httpsHeaders });
+    assert.equal(rHealth.status, 200);
+    assert.equal(refreshArg, true);
+
+    // /api/campaigns/c1/approve returns 409 JSON blockers
+    const rApprove = await fetch(`${base}/api/campaigns/c1/approve`, {
+      method: "POST",
+      headers: { ...httpsHeaders, Origin: "https://one.run.app", "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rApprove.status, 409);
+    const approveJson = await rApprove.json();
+    assert.equal(approveJson.blockers[0].code, "OBSERVED_131042");
+
+    // /api/status returns masked recentTestSends & queuePreview
+    const rStatus = await fetch(`${base}/api/status`, { headers: httpsHeaders });
+    assert.equal(rStatus.status, 200);
+    const stJson = await rStatus.json();
+    assert.equal(stJson.recentTestSends.length, 1);
+    assert.match(stJson.recentTestSends[0].maskedPhone, /^\+91\*{4,}3210$/);
+    assert.ok(Array.isArray(stJson.queuePreview.items));
   } finally {
     server.close();
   }

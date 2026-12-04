@@ -8,6 +8,7 @@ const { normalizeIndianMobileE164 } = require("./sheets-sync");
 const STATUS_RANK = Object.freeze({
   QUEUED: 0,
   SENDING: 1,
+  SENDING_UNKNOWN: 1,
   ACCEPTED: 2,
   DELIVERED: 3,
   READ: 4,
@@ -60,7 +61,10 @@ function mapMetaWebhookStatus(rawStatus) {
   const statusStr = String(rawStatus?.status || "").toLowerCase();
   const errorObj = Array.isArray(rawStatus?.errors) && rawStatus.errors[0] ? rawStatus.errors[0] : null;
   const errorCode = errorObj ? Number(errorObj.code) || null : null;
-  const errorDetail = errorObj ? String(errorObj.title || errorObj.message || "").slice(0, 400) : null;
+  const baseMsg = errorObj ? String(errorObj.title || errorObj.message || "").trim() : "";
+  const extraDetail = errorObj?.error_data?.details ? String(errorObj.error_data.details).trim() : "";
+  const combinedDetail = [baseMsg, extraDetail].filter(Boolean).join(" — ").slice(0, 400);
+  const errorDetail = errorObj ? combinedDetail || null : null;
 
   if (statusStr === "sent") return { status: "ACCEPTED", errorCode, errorDetail };
   if (statusStr === "delivered") return { status: "DELIVERED", errorCode, errorDetail };
@@ -82,7 +86,7 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
     const res = await db.query(
       `INSERT INTO campaign_events (salon_id, dedup_key, event_type, wamid, customer_phone, payload)
        VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (dedup_key) DO NOTHING
+       ON CONFLICT (salon_id, dedup_key) DO NOTHING
        RETURNING id`,
       [config.salonId, dedupKey, eventType, wamid, customerPhone, JSON.stringify(payload || {})]
     );
@@ -122,6 +126,12 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
         status: "PAUSED",
         pauseReason: tripReason,
       });
+      await campaignWorker.notifyOwnerOnPause?.({
+        campaignId,
+        reason: tripReason,
+        errorCode: null,
+        nowMs,
+      });
       await claimDedupEvent(`circuit:rolling:${campaignId}:${todayIst}:${optOuts}:${hardFails}`, "CIRCUIT_TRIP", {
         campaignId,
         tripReason,
@@ -134,6 +144,97 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
     return false;
   }
 
+  function isStaleTransition(currentStatus, nextStatus) {
+    const currentIsTerminal = TERMINAL_ERROR_STATUSES.has(currentStatus);
+    const nextIsTerminal = TERMINAL_ERROR_STATUSES.has(nextStatus);
+    if (currentIsTerminal) return true;
+    if (
+      !nextIsTerminal &&
+      currentStatus in STATUS_RANK &&
+      nextStatus in STATUS_RANK &&
+      STATUS_RANK[nextStatus] <= STATUS_RANK[currentStatus]
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async function applyMonotonicStatusUpdate(tableName, rowId, mapped) {
+    const nextIsTerminal = TERMINAL_ERROR_STATUSES.has(mapped.status);
+    const nextRank = STATUS_RANK[mapped.status] ?? 99;
+    const res = await db.query(
+      `UPDATE ${tableName}
+       SET status = $2,
+           meta_error_code = COALESCE($3, meta_error_code),
+           meta_error_detail = COALESCE($4, meta_error_detail),
+           updated_at = NOW()
+       WHERE id = $1
+         AND status NOT IN ('FAILED', 'CAPPED_131049', 'HELD_FOR_QUALITY', 'RESOLVED_MANUAL')
+         AND (
+           $5::boolean = TRUE
+           OR (
+             CASE status
+               WHEN 'QUEUED' THEN 0
+               WHEN 'SENDING' THEN 1
+               WHEN 'SENDING_UNKNOWN' THEN 1
+               WHEN 'ACCEPTED' THEN 2
+               WHEN 'DELIVERED' THEN 3
+               WHEN 'READ' THEN 4
+               ELSE 99
+             END
+           ) < $6::integer
+         )
+       RETURNING id, status`,
+      [rowId, mapped.status, mapped.errorCode, mapped.errorDetail, nextIsTerminal, nextRank]
+    );
+    return res.rows || [];
+  }
+
+  async function reconcileByRecipientId({ tableName, phoneCol, wamid, rawRecipientId }) {
+    if (!rawRecipientId) return null;
+    const norm = normalizeIndianMobileE164(rawRecipientId);
+    if (!norm.valid) return null;
+
+    const recRes = await db.query(
+      `SELECT id, campaign_id, ${phoneCol} AS phone, status, wamid
+       FROM ${tableName}
+       WHERE salon_id = $1
+         AND ${phoneCol} = $2
+         AND wamid IS NULL
+         AND status IN ('SENDING', 'SENDING_UNKNOWN')
+         AND created_at > NOW() - INTERVAL '24 hours'
+       ORDER BY created_at DESC
+       LIMIT 2`,
+      [config.salonId, norm.phoneE164]
+    );
+    const candidates = recRes.rows || [];
+    if (candidates.length === 0) return null;
+    if (candidates.length > 1) {
+      logEvent("warn", "ambiguous_recipient_id_reconciliation", {
+        salonId: config.salonId,
+        table: tableName,
+        candidateCount: candidates.length,
+        wamid,
+        maskedPhone: maskPhone(norm.phoneE164),
+      });
+      return null;
+    }
+
+    const row = candidates[0];
+    const phone = row.phone || row.customer_phone || row.recipient_phone || null;
+    await db.query(
+      `UPDATE ${tableName} SET wamid = $2, updated_at = NOW() WHERE id = $1 AND wamid IS NULL`,
+      [row.id, wamid]
+    );
+    logEvent("info", tableName === "campaign_test_sends" ? "test_send_reconciled_unknown_wamid" : "dispatch_reconciled_unknown_wamid", {
+      dispatchId: row.id,
+      table: tableName,
+      wamid,
+      maskedPhone: maskPhone(phone),
+    });
+    return { ...row, phone };
+  }
+
   async function handleStatusUpdate(rawStatus, nowMs = Date.now()) {
     const wamid = rawStatus?.id;
     const mapped = mapMetaWebhookStatus(rawStatus);
@@ -143,81 +244,112 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
     const isNew = await claimDedupEvent(dedupKey, "STATUS_UPDATE", rawStatus, { wamid });
     if (!isNew) return { duplicate: true };
 
-    // 1. Primary lookup by wamid
-    let dispRes = await db.query(
+    // 4-step lookup order: (1) dispatches wamid -> (2) test_sends wamid -> (3) dispatches recipient_id -> (4) test_sends recipient_id
+    let dispatch = null;
+    let testSend = null;
+
+    const dispRes = await db.query(
       `SELECT id, campaign_id, customer_phone, status, wamid
        FROM campaign_dispatches
        WHERE salon_id = $1 AND wamid = $2`,
       [config.salonId, wamid]
     );
-    let dispatch = dispRes.rows?.[0] || null;
+    dispatch = dispRes.rows?.[0] || null;
 
-    // 2. Codex High #4: SENDING_UNKNOWN reconciliation via recipient_id when wamid was lost in crash
-    if (!dispatch && rawStatus.recipient_id) {
-      const norm = normalizeIndianMobileE164(rawStatus.recipient_id);
-      if (norm.valid) {
-        const recRes = await db.query(
-          `SELECT id, campaign_id, customer_phone, status, wamid
-           FROM campaign_dispatches
-           WHERE salon_id = $1
-             AND customer_phone = $2
-             AND wamid IS NULL
-             AND status IN ('SENDING', 'SENDING_UNKNOWN')
-             AND created_at > NOW() - INTERVAL '24 hours'
-           ORDER BY created_at DESC
-           LIMIT 1`,
-          [config.salonId, norm.phoneE164]
-        );
-        dispatch = recRes.rows?.[0] || null;
-        if (dispatch) {
-          await db.query(
-            `UPDATE campaign_dispatches SET wamid = $2, updated_at = NOW() WHERE id = $1 AND wamid IS NULL`,
-            [dispatch.id, wamid]
-          );
-          logEvent("info", "dispatch_reconciled_unknown_wamid", {
-            dispatchId: dispatch.id,
-            wamid,
-            maskedPhone: maskPhone(dispatch.customer_phone),
-          });
-        }
+    if (!dispatch) {
+      const testRes = await db.query(
+        `SELECT id, campaign_id, recipient_phone, status, wamid
+         FROM campaign_test_sends
+         WHERE salon_id = $1 AND wamid = $2`,
+        [config.salonId, wamid]
+      );
+      testSend = testRes.rows?.[0] || null;
+    }
+
+    if (!dispatch && !testSend) {
+      const recDisp = await reconcileByRecipientId({
+        tableName: "campaign_dispatches",
+        phoneCol: "customer_phone",
+        wamid,
+        rawRecipientId: rawStatus.recipient_id,
+      });
+      if (recDisp) {
+        dispatch = { ...recDisp, customer_phone: recDisp.phone };
       }
     }
 
-    if (!dispatch) {
+    if (!dispatch && !testSend) {
+      const recTest = await reconcileByRecipientId({
+        tableName: "campaign_test_sends",
+        phoneCol: "recipient_phone",
+        wamid,
+        rawRecipientId: rawStatus.recipient_id,
+      });
+      if (recTest) {
+        testSend = { ...recTest, recipient_phone: recTest.phone };
+      }
+    }
+
+    if (!dispatch && !testSend) {
       return { unmatched: true, wamid };
+    }
+
+    if (testSend) {
+      if (isStaleTransition(testSend.status, mapped.status)) {
+        return { stale: true, isTestSend: true, currentStatus: testSend.status, nextStatus: mapped.status };
+      }
+      const updatedTestRows = await applyMonotonicStatusUpdate("campaign_test_sends", testSend.id, mapped);
+      if (updatedTestRows.length === 0) {
+        return { stale: true, isTestSend: true, currentStatus: testSend.status, nextStatus: mapped.status };
+      }
+
+      if (mapped.status === "HELD_FOR_QUALITY" || (mapped.errorCode && FATAL_TEMPLATE_ERRORS.has(mapped.errorCode))) {
+        const activeRes = await db.query(
+          `SELECT id FROM campaigns WHERE salon_id = $1 AND status = 'ACTIVE' LIMIT 1`,
+          [config.salonId]
+        );
+        const activeCampaign = activeRes.rows?.[0];
+        if (activeCampaign) {
+          const reason =
+            mapped.status === "HELD_FOR_QUALITY"
+              ? "Circuit breaker: Meta held_for_quality_assessment pacing triggered on test-send"
+              : `Circuit breaker: Meta webhook fatal error ${mapped.errorCode} (${mapped.errorDetail}) on test-send`;
+          await campaignWorker.setCampaignStatus({
+            campaignId: activeCampaign.id,
+            status: "PAUSED",
+            pauseReason: reason,
+          });
+          await campaignWorker.notifyOwnerOnPause?.({
+            campaignId: activeCampaign.id,
+            reason,
+            errorCode: mapped.errorCode,
+            nowMs,
+          });
+          await claimDedupEvent(`circuit:test_webhook:${testSend.id}:${mapped.status}`, "CIRCUIT_TRIP", {
+            campaignId: activeCampaign.id,
+            reason,
+          });
+          return { updated: true, isTestSend: true, nextStatus: mapped.status, circuitTripped: true };
+        }
+      }
+
+      return { updated: true, isTestSend: true, nextStatus: mapped.status };
     }
 
     const currentStatus = dispatch.status;
     const nextStatus = mapped.status;
-
-    // Monotonic status guard: never downgrade READ -> DELIVERED, and never overwrite terminal error with stale earlier status
-    const currentIsTerminal = TERMINAL_ERROR_STATUSES.has(currentStatus);
-    const nextIsTerminal = TERMINAL_ERROR_STATUSES.has(nextStatus);
-    if (currentIsTerminal) {
-      return { stale: true, currentStatus, nextStatus };
-    }
-    if (
-      !nextIsTerminal &&
-      currentStatus in STATUS_RANK &&
-      nextStatus in STATUS_RANK &&
-      STATUS_RANK[nextStatus] <= STATUS_RANK[currentStatus]
-    ) {
+    if (isStaleTransition(currentStatus, nextStatus)) {
       return { stale: true, currentStatus, nextStatus };
     }
 
-    await db.query(
-      `UPDATE campaign_dispatches
-       SET status = $2,
-           meta_error_code = COALESCE($3, meta_error_code),
-           meta_error_detail = COALESCE($4, meta_error_detail),
-           updated_at = NOW()
-       WHERE id = $1`,
-      [dispatch.id, nextStatus, mapped.errorCode, mapped.errorDetail]
-    );
+    const updatedRows = await applyMonotonicStatusUpdate("campaign_dispatches", dispatch.id, mapped);
+    if (updatedRows.length === 0) {
+      return { stale: true, currentStatus, nextStatus };
+    }
 
     if (sheetsSync) await sheetsSync.enqueueSync(dispatch.customer_phone);
 
-    // Immediate circuit breaker on held_for_quality_assessment or fatal template/auth error codes
+    // Immediate circuit breaker on held_for_quality_assessment or fatal template/auth/billing error codes
     if (nextStatus === "HELD_FOR_QUALITY" || (mapped.errorCode && FATAL_TEMPLATE_ERRORS.has(mapped.errorCode))) {
       const reason =
         nextStatus === "HELD_FOR_QUALITY"
@@ -227,6 +359,12 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
         campaignId: dispatch.campaign_id,
         status: "PAUSED",
         pauseReason: reason,
+      });
+      await campaignWorker.notifyOwnerOnPause?.({
+        campaignId: dispatch.campaign_id,
+        reason,
+        errorCode: mapped.errorCode,
+        nowMs,
       });
       await claimDedupEvent(`circuit:webhook:${dispatch.id}:${nextStatus}`, "CIRCUIT_TRIP", {
         campaignId: dispatch.campaign_id,
@@ -412,15 +550,51 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
   }
 
   async function handleWebhookPayload(body, nowMs = Date.now()) {
-    const results = { statuses: [], messages: [] };
+    const results = { statuses: [], messages: [], ignoredChanges: 0 };
     if (!body || body.object !== "whatsapp_business_account" || !Array.isArray(body.entry)) {
       return results;
     }
 
     for (const entry of body.entry) {
+      const entryId = entry?.id ? String(entry.id) : "";
       for (const change of entry.changes || []) {
         const value = change?.value;
         if (!value) continue;
+
+        const incomingPhoneId = value?.metadata?.phone_number_id
+          ? String(value.metadata.phone_number_id)
+          : "";
+        const hasMessageOrStatus = Array.isArray(value.statuses) || Array.isArray(value.messages);
+        if (hasMessageOrStatus) {
+          if (!incomingPhoneId || (config.phoneNumberId && incomingPhoneId !== String(config.phoneNumberId))) {
+            results.ignoredChanges += 1;
+            logEvent(
+              "info",
+              incomingPhoneId ? "webhook_ignored_other_phone_number_id" : "webhook_ignored_missing_phone_number_id",
+              {
+                expectedPhoneNumberId: config.phoneNumberId || null,
+                incomingPhoneNumberId: incomingPhoneId || null,
+              }
+            );
+            continue;
+          }
+        } else if (incomingPhoneId) {
+          if (config.phoneNumberId && incomingPhoneId !== String(config.phoneNumberId)) {
+            results.ignoredChanges += 1;
+            logEvent("info", "webhook_ignored_other_phone_number_id", {
+              expectedPhoneNumberId: config.phoneNumberId,
+              incomingPhoneNumberId: incomingPhoneId,
+            });
+            continue;
+          }
+        } else if (!config.wabaId || entryId !== String(config.wabaId)) {
+          results.ignoredChanges += 1;
+          logEvent("info", "webhook_ignored_unverified_waba", {
+            entryId: entryId || null,
+            configuredWabaId: config.wabaId || null,
+          });
+          continue;
+        }
 
         if (Array.isArray(value.statuses)) {
           for (const st of value.statuses) {
