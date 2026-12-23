@@ -10,3 +10,4 @@ Permanent orphan branch storing sanitized verification evidence for `salon-campa
 
 ## Runs
 - `runs/20261210T2211+0530/` — Phase 6 Deployment Preflight (`BLOCKED` at Phase 6.1 gate).
+- `runs/20261223T1354+0530/` — Comprehensive Project Review, GStack CEO Review, TDD Remediation, Node 22 Docker Verification & GitHub Publication (`COMPLETE` for authorized local/Docker/GitHub scope).

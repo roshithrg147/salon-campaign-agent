@@ -1,0 +1,153 @@
+
+> salon-campaign-agent@1.0.0 test
+> node --test test/*.test.js
+
+{"ts":"2026-12-23T08:30:55.312Z","level":"warn","severity":"WARNING","event":"slogan_ai_gemini_failed","error":"503 Service Unavailable"}
+{"ts":"2026-12-23T08:30:55.313Z","level":"warn","severity":"WARNING","event":"slogan_ai_gemini_failed","error":"down"}
+{"ts":"2026-12-23T08:30:55.313Z","level":"warn","severity":"WARNING","event":"slogan_ai_nvidia_failed","error":"NVIDIA HTTP 500: boom"}
+{"ts":"2026-12-23T08:30:55.315Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_1","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_1","maskedPhone":"+91******0001"}
+{"ts":"2026-12-23T08:30:55.316Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_2","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_2","maskedPhone":"+91******0002"}
+{"ts":"2026-12-23T08:30:55.316Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_3","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_3","maskedPhone":"+91******0003"}
+{"ts":"2026-12-23T08:30:55.316Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_4","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_4","maskedPhone":"+91******0004"}
+{"ts":"2026-12-23T08:30:55.316Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_5","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_5","maskedPhone":"+91******0005"}
+{"ts":"2026-12-23T08:30:55.317Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_6","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_6","maskedPhone":"+91******0006"}
+{"ts":"2026-12-23T08:30:55.317Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_7","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_7","maskedPhone":"+91******0007"}
+{"ts":"2026-12-23T08:30:55.317Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_8","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_8","maskedPhone":"+91******0008"}
+{"ts":"2026-12-23T08:30:55.317Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_9","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_9","maskedPhone":"+91******0009"}
+{"ts":"2026-12-23T08:30:55.317Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_10","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_10","maskedPhone":"+91******0010"}
+{"ts":"2026-12-23T08:30:55.317Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_11","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_11","maskedPhone":"+91******0011"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_12","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_12","maskedPhone":"+91******0012"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_13","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_13","maskedPhone":"+91******0013"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_14","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_14","maskedPhone":"+91******0014"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_15","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_15","maskedPhone":"+91******0015"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_16","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_16","maskedPhone":"+91******0016"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_17","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_17","maskedPhone":"+91******0017"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_18","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_18","maskedPhone":"+91******0018"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_19","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_19","maskedPhone":"+91******0019"}
+{"ts":"2026-12-23T08:30:55.318Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_20","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_20","maskedPhone":"+91******0020"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_21","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_21","maskedPhone":"+91******0021"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_22","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_22","maskedPhone":"+91******0022"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_23","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_23","maskedPhone":"+91******0023"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_24","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_24","maskedPhone":"+91******0024"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_25","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_25","maskedPhone":"+91******0025"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_26","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_26","maskedPhone":"+91******0026"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_27","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_27","maskedPhone":"+91******0027"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_28","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_28","maskedPhone":"+91******0028"}
+{"ts":"2026-12-23T08:30:55.319Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_29","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_29","maskedPhone":"+91******0029"}
+{"ts":"2026-12-23T08:30:55.320Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_30","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_30","maskedPhone":"+91******0030"}
+{"ts":"2026-12-23T08:30:55.320Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_31","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_31","maskedPhone":"+91******0031"}
+{"ts":"2026-12-23T08:30:55.320Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_32","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_32","maskedPhone":"+91******0032"}
+{"ts":"2026-12-23T08:30:55.320Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_33","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_33","maskedPhone":"+91******0033"}
+{"ts":"2026-12-23T08:30:55.320Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_34","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_34","maskedPhone":"+91******0034"}
+{"ts":"2026-12-23T08:30:55.320Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_35","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_35","maskedPhone":"+91******0035"}
+{"ts":"2026-12-23T08:30:55.320Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_36","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_36","maskedPhone":"+91******0036"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_37","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_37","maskedPhone":"+91******0037"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_38","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_38","maskedPhone":"+91******0038"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_39","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_39","maskedPhone":"+91******0039"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_40","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_40","maskedPhone":"+91******0040"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_41","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_41","maskedPhone":"+91******0041"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_42","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_42","maskedPhone":"+91******0042"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_43","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_43","maskedPhone":"+91******0043"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_44","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_44","maskedPhone":"+91******0044"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_45","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_45","maskedPhone":"+91******0045"}
+{"ts":"2026-12-23T08:30:55.321Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_46","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_46","maskedPhone":"+91******0046"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_47","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_47","maskedPhone":"+91******0047"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_48","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_48","maskedPhone":"+91******0048"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_49","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_49","maskedPhone":"+91******0049"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_50","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_50","maskedPhone":"+91******0050"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_51","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_51","maskedPhone":"+91******0051"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_52","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_52","maskedPhone":"+91******0052"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_53","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_53","maskedPhone":"+91******0053"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_54","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_54","maskedPhone":"+91******0054"}
+{"ts":"2026-12-23T08:30:55.322Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_55","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_55","maskedPhone":"+91******0055"}
+{"ts":"2026-12-23T08:30:55.323Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_56","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_56","maskedPhone":"+91******0056"}
+{"ts":"2026-12-23T08:30:55.323Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_57","posterSlot":1,"posterStrategy":"round_robin","wamid":"wamid_57","maskedPhone":"+91******0057"}
+{"ts":"2026-12-23T08:30:55.323Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_58","posterSlot":2,"posterStrategy":"round_robin","wamid":"wamid_58","maskedPhone":"+91******0058"}
+{"ts":"2026-12-23T08:30:55.323Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_59","posterSlot":3,"posterStrategy":"round_robin","wamid":"wamid_59","maskedPhone":"+91******0059"}
+{"ts":"2026-12-23T08:30:55.323Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_60","posterSlot":4,"posterStrategy":"round_robin","wamid":"wamid_60","maskedPhone":"+91******0060"}
+✔ Fail-closed config rejects missing secrets and weak production password (1.381863ms)
+✔ Poster upload validation enforces JPEG/PNG magic bytes and 5 MB limit (3.202071ms)
+✔ Meta 132018 sanitizer collapses newlines, tabs, and >4 spaces and enforces 160-char max (0.268504ms)
+✔ Vision AI drafter falls back Gemini -> NVIDIA -> graceful manual empty string (1.626092ms)
+✔ Persistent rotation cursor splits 60 sends across 2 days evenly (15/15/15/15) and enforces consent gate (10.389818ms)
+{"ts":"2026-12-23T08:30:55.344Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_2","posterSlot":1,"posterStrategy":"round_robin","wamid":"w_1","maskedPhone":"+91******0002"}
+{"ts":"2026-12-23T08:30:55.344Z","level":"info","severity":"INFO","event":"dispatch_aborted_opted_out_pre_send","dispatchId":"disp_3","maskedPhone":"+91******0003"}
+{"ts":"2026-12-23T08:30:55.345Z","level":"info","severity":"INFO","event":"poster_media_refreshed","salonId":"salon_test","posterId":"p_stale","slotIndex":1,"mediaId":"new_media_1"}
+{"ts":"2026-12-23T08:30:55.345Z","level":"warn","severity":"WARNING","event":"dispatch_quarantined_sending_unknown","salonId":"salon_test","dispatchId":"disp_stuck","maskedPhone":"+91******0099"}
+✔ Advisory lock prevents quota overrun on concurrent ticks + pre-POST opted_out aborts send (20.904412ms)
+✔ EXP-4 refreshes Meta media_id >25d old; SENDING_UNKNOWN reaper quarantines without retry; EXP-2/EXP-3 work (1.760972ms)
+{"ts":"2026-12-23T08:30:55.375Z","level":"warn","severity":"WARNING","event":"webhook_missing_signature"}
+{"ts":"2026-12-23T08:30:55.398Z","level":"warn","severity":"WARNING","event":"campaign_approve_forced_unverified_graph","salonId":"salon_test","campaignId":"camp_1","unverifiedCodes":["GRAPH_API_UNREACHABLE"]}
+{"ts":"2026-12-23T08:30:55.399Z","level":"info","severity":"INFO","event":"campaign_approved","salonId":"salon_test","campaignId":"camp_1"}
+{"ts":"2026-12-23T08:30:55.400Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_1","posterSlot":2,"posterStrategy":"round_robin","wamid":"w_+919800000010","maskedPhone":"+91******0010"}
+{"ts":"2026-12-23T08:30:55.400Z","level":"warn","severity":"WARNING","event":"test_send_quarantined_sending_unknown","salonId":"salon_test","testSendId":"t_stale","maskedPhone":"+91******3210"}
+{"ts":"2026-12-23T08:30:55.400Z","level":"warn","severity":"WARNING","event":"owner_pause_alert_failed","salonId":"salon_test","campaignId":"camp_1","errorCode":500,"error":"transient"}
+{"ts":"2026-12-23T08:30:55.401Z","level":"info","severity":"INFO","event":"owner_pause_alert_sent","salonId":"salon_test","campaignId":"camp_1","wamid":"w_alert"}
+{"ts":"2026-12-23T08:30:55.401Z","level":"info","severity":"INFO","event":"campaign_status_changed","salonId":"salon_test","campaignId":"camp_1","status":"PAUSED","pauseReason":"Temporary pause"}
+{"ts":"2026-12-23T08:30:55.401Z","level":"info","severity":"INFO","event":"campaign_status_changed","salonId":"salon_test","campaignId":"camp_1","status":"ACTIVE","pauseReason":null}
+{"ts":"2026-12-23T08:30:55.401Z","level":"critical","severity":"CRITICAL","event":"owner_alert_out_of_band_required","salonId":"salon_test","campaignId":"camp_1","campaignName":"Test & Alert","errorCode":131042,"reason":"Billing"}
+{"ts":"2026-12-23T08:30:55.401Z","level":"info","severity":"INFO","event":"campaign_status_changed","salonId":"salon_test","campaignId":"camp_1","status":"PAUSED","pauseReason":"Circuit breaker tripped on Meta error 190: Invalid OAuth access token"}
+{"ts":"2026-12-23T08:30:55.401Z","level":"critical","severity":"CRITICAL","event":"owner_alert_out_of_band_required","salonId":"salon_test","campaignId":"camp_1","campaignName":"Multi Test","errorCode":190,"reason":"Circuit breaker tripped on Meta error 190: Invalid OAuth access token"}
+✔ Express HTTP security: fail-closed HMAC, Cron Secret, Basic Auth, CSRF, and multer upload (48.760539ms)
+✔ Multi-origin CSRF allowlist, template TTL/alert CLI, MM Lite endpoint toggle & Graph health caching (1.668773ms)
+✔ EXP-A: observedBlocker clears ONLY on newer DELIVERED/READ send + D8 fail-closed Approve gate (1.846702ms)
+✔ EXP-B/D/E: tracked test-send DB 10/hr quota, sender monotonicity, test reaper, alert claim release & queue preview (1.946863ms)
+✔ D6 & D3: test-send stages 1 SENDING row at a time and pauses ACTIVE campaign + aborts batch on sync fatal error (0.487402ms)
+{"ts":"2026-12-23T08:30:55.416Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_501","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.59884036871146","maskedPhone":"+91******0000"}
+{"ts":"2026-12-23T08:30:55.416Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_502","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.8496046154043115","maskedPhone":"+91******0001"}
+{"ts":"2026-12-23T08:30:55.416Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_503","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.9788976277217002","maskedPhone":"+91******0002"}
+{"ts":"2026-12-23T08:30:55.417Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_504","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.4657107991790935","maskedPhone":"+91******0003"}
+{"ts":"2026-12-23T08:30:55.417Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_505","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.5492370203232919","maskedPhone":"+91******0004"}
+{"ts":"2026-12-23T08:30:55.417Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_506","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.9928058489578603","maskedPhone":"+91******0005"}
+{"ts":"2026-12-23T08:30:55.417Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_507","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.6418617671534126","maskedPhone":"+91******0006"}
+{"ts":"2026-12-23T08:30:55.418Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_508","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.8543651940107185","maskedPhone":"+91******0007"}
+{"ts":"2026-12-23T08:30:55.418Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_509","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.6956449131559858","maskedPhone":"+91******0008"}
+{"ts":"2026-12-23T08:30:55.418Z","level":"info","severity":"INFO","event":"dispatch_accepted","salonId":"salon_test","campaignId":"camp_1","dispatchId":"disp_510","posterSlot":3,"posterStrategy":"thompson","wamid":"w_0.008936619887241481","maskedPhone":"+91******0009"}
+{"ts":"2026-12-23T08:30:55.419Z","level":"info","severity":"INFO","event":"campaign_status_changed","salonId":"salon_test","campaignId":"c_active","status":"ARCHIVED","pauseReason":null}
+{"ts":"2026-12-23T08:30:55.419Z","level":"info","severity":"INFO","event":"campaign_status_changed","salonId":"salon_test","campaignId":"c_paused","status":"ACTIVE","pauseReason":null}
+{"ts":"2026-12-23T08:30:55.419Z","level":"info","severity":"INFO","event":"campaign_status_changed","salonId":"salon_test","campaignId":"c_paused","status":"COMPLETED","pauseReason":null}
+{"ts":"2026-12-23T08:30:55.419Z","level":"info","severity":"INFO","event":"poster_media_refreshed","salonId":"salon_test","posterId":"p_1","slotIndex":1,"mediaId":"m_ok"}
+✔ HTTP dual APP_ORIGIN CSRF, GET /api/meta/health, approve 409 blockers, and test-send slotIndex validation (11.564347ms)
+✔ TODOS #2: Thompson sampling stays equal round-robin <500 delivered and weights winners >=500 delivered (5.083883ms)
+{"ts":"2026-12-23T08:30:55.426Z","level":"warn","severity":"WARNING","event":"meta_health_fetch_failed","errorCode":190,"error":"Invalid OAuth 2.0 Access Token"}
+{"ts":"2026-12-23T08:30:55.426Z","level":"error","severity":"ERROR","event":"meta_send_missing_wamid","type":"marketing_template","templateName":"salon_promo_poster_v1","mode":"standard","maskedPhone":"919*****3210","httpStatus":200}
+{"ts":"2026-12-23T08:30:55.427Z","level":"info","severity":"INFO","event":"campaign_status_changed","salonId":"salon_test","campaignId":"camp_ambig","status":"COMPLETED","pauseReason":null}
+{"ts":"2026-12-23T08:30:55.428Z","level":"info","severity":"INFO","event":"campaign_status_changed","salonId":"salon_test","campaignId":"11111111-1111-4111-8111-111111111111","status":"PAUSED","pauseReason":"Circuit breaker: 5/5 (100%) non-131049 failures today"}
+{"ts":"2026-12-23T08:30:55.428Z","level":"warn","severity":"WARNING","event":"owner_pause_alert_failed","salonId":"salon_test","campaignId":"11111111-1111-4111-8111-111111111111","error":"metaApi.sendAlertTemplate is not a function"}
+✔ Phase 3.1: setCampaignStatus enforces state-machine guards, 23505 resume conflict, TOCTOU approve & HTTP slot checks (6.818572ms)
+✔ Phase 3.2: Meta Health 190/RED isolation vs forceApprove & postMessages missing-wamid ambiguity (1.031334ms)
+✔ Phase 3.3: SENDING_UNKNOWN dispatch/test safety, COOLDOWN_PENDING guard, Step 5b fixes & config checks (1.312828ms)
+✔ F-01: runDispatchTick trips rolling 25% failure circuit breaker on synchronous non-fatal Meta 4xx failures (0.972224ms)
+✔ F-03/F-04/F-06: HTTP API validates campaign integer bounds, UUID route params, and multi-proxy x-forwarded-proto (7.470547ms)
+{"ts":"2026-12-23T08:30:55.239Z","level":"error","severity":"ERROR","event":"sheets_sync_from_sheet_failed","error":"Required Google Sheet header(s) not found in Row 1: Name, Phone"}
+{"ts":"2026-12-23T08:30:55.240Z","level":"info","severity":"INFO","event":"sheets_sync_from_sheet_ok","totalRowsScanned":4,"validContacts":2,"eligibleConsented":1,"invalidPhones":1,"duplicatePhones":1,"syncedAt":"2026-12-23T08:30:55.240Z"}
+{"ts":"2026-12-23T08:30:55.241Z","level":"info","severity":"INFO","event":"sheets_flush_ok","flushedContacts":2,"cellUpdates":12}
+{"ts":"2026-12-23T08:30:55.241Z","level":"error","severity":"ERROR","event":"sheets_flush_failed_backoff","pendingCount":2,"error":"HTTP 429 Quota exceeded"}
+✔ normalizeIndianMobileE164 handles valid Indian mobiles and rejects landlines/junk (1.218113ms)
+✔ syncFromSheet fails loudly on missing headers, quarantines invalid/dupes, and never resets opted_out (1.929137ms)
+✔ flushQueue resolves live E.164 rows after Sheet reordering, coalesces into 1 batchUpdate, and backs off on 429 (0.925587ms)
+{"ts":"2026-12-23T08:30:55.267Z","level":"info","severity":"INFO","event":"sheets_flush_ok","flushedContacts":1,"cellUpdates":6}
+✔ F-02: flushQueue coalesces concurrent in-process calls via single-flight lock (25.744367ms)
+{"ts":"2026-12-23T08:30:55.241Z","level":"info","severity":"INFO","event":"dispatch_reconciled_unknown_wamid","dispatchId":"d_unknown","table":"campaign_dispatches","wamid":"wamid_late_recovered","maskedPhone":"+91******3211"}
+{"ts":"2026-12-23T08:30:55.243Z","level":"info","severity":"INFO","event":"webhook_ignored_other_phone_number_id","expectedPhoneNumberId":"PN_CAMP","incomingPhoneNumberId":"PN_AURA"}
+{"ts":"2026-12-23T08:30:55.243Z","level":"info","severity":"INFO","event":"webhook_ignored_missing_phone_number_id","expectedPhoneNumberId":"PN_CAMP","incomingPhoneNumberId":null}
+{"ts":"2026-12-23T08:30:55.243Z","level":"info","severity":"INFO","event":"webhook_ignored_missing_phone_number_id","expectedPhoneNumberId":"PN_CAMP","incomingPhoneNumberId":null}
+{"ts":"2026-12-23T08:30:55.243Z","level":"info","severity":"INFO","event":"webhook_ignored_missing_phone_number_id","expectedPhoneNumberId":"PN_CAMP","incomingPhoneNumberId":null}
+{"ts":"2026-12-23T08:30:55.243Z","level":"warn","severity":"WARNING","event":"ambiguous_recipient_id_reconciliation","salonId":"salon_test","table":"campaign_test_sends","candidateCount":2,"wamid":"w_unknown_2","maskedPhone":"+91******0001"}
+{"ts":"2026-12-23T08:30:55.244Z","level":"info","severity":"INFO","event":"dispatch_reconciled_unknown_wamid","dispatchId":"d_fresh","table":"campaign_dispatches","wamid":"w_fresh_ok","maskedPhone":"+91******3211"}
+{"ts":"2026-12-23T08:30:55.245Z","level":"warn","severity":"WARNING","event":"ambiguous_recipient_id_reconciliation","salonId":"salon_test","table":"cross_table","candidateCount":2,"wamid":"w_cross","maskedPhone":"+44******3456"}
+{"ts":"2026-12-23T08:30:55.245Z","level":"info","severity":"INFO","event":"test_send_reconciled_unknown_wamid","dispatchId":"t_solo","table":"campaign_test_sends","wamid":"w_solo_fatal","maskedPhone":"+91******3288"}
+✔ 3-way inbound classifier separates OPTED_OUT, NOT_INTERESTED, and LEAD_GENERATED accurately (0.857318ms)
+✔ Status webhooks enforce monotonic progression, reconcile SENDING_UNKNOWN via recipient_id, and trip circuit breaker (3.030362ms)
+✔ Inbound webhooks handle Quick Reply LEAD + single EXP-1 handoff, NOT_INTERESTED, reactions, and matched/unmatched STOP (1.0105ms)
+✔ Fail-closed webhook WABA/phone_number_id isolation, ambiguous recipient_id refusal & error_data.details (0.838975ms)
+✔ Test-send isolation vs ACTIVE campaign pause on 131042, 131026 non-fatal exclusion, and concurrent SQL rank guard (0.543627ms)
+✔ Phase 3.4: Webhook TTL boundaries (24h reconcile & 30d inbound), TX dedup rollback, watermark resume, opt-out suppression & international E.164 (1.842136ms)
+ℹ tests 29
+ℹ suites 0
+ℹ pass 29
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 660.945529
