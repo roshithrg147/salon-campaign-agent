@@ -189,6 +189,24 @@ function createMetaApi(config, deps = {}) {
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         const wamid = data?.messages?.[0]?.id || null;
+        if (!wamid) {
+          logEvent("error", "meta_send_missing_wamid", {
+            ...context,
+            maskedPhone: maskPhone(requestBody.to),
+            httpStatus: res.status,
+          });
+          return {
+            ok: false,
+            status: res.status,
+            wamid: null,
+            data,
+            errorCode: null,
+            errorMessage: "Meta Graph returned 200 without messages[0].id",
+            isFatalTemplate: false,
+            isFrequencyCap: false,
+            ambiguousNetworkError: true,
+          };
+        }
         return {
           ok: true,
           status: res.status,
@@ -390,14 +408,24 @@ function createMetaApi(config, deps = {}) {
       const missingStatus = hasWabaId ? "NOT_FOUND" : "UNKNOWN_NO_WABA_ID";
       try {
         const phoneUrl = `${baseUrl}/${config.phoneNumberId}?fields=id,verified_name,display_phone_number,quality_rating,messaging_limit_tier,status,name_status,health_status`;
-        const requests = [fetchGraphJson(phoneUrl)];
-        if (hasWabaId) {
-          const wabaUrl = `${baseUrl}/${config.wabaId}?fields=id,name,account_review_status,message_template_namespace,on_behalf_of_business_info`;
-          const tplUrl = `${baseUrl}/${config.wabaId}/message_templates?fields=name,language,status,category,quality_score&limit=100`;
-          requests.push(fetchGraphJson(wabaUrl), fetchGraphJson(tplUrl));
-        }
+        const wabaUrl = `${baseUrl}/${config.wabaId}?fields=id,name,account_review_status,message_template_namespace,on_behalf_of_business_info`;
+        const tplUrl = `${baseUrl}/${config.wabaId}/message_templates?fields=name,language,status,category,quality_score&limit=100`;
 
-        const [phoneData, wabaData, firstTplData] = await Promise.all(requests);
+        const settled = await Promise.allSettled(
+          hasWabaId
+            ? [fetchGraphJson(phoneUrl), fetchGraphJson(wabaUrl), fetchGraphJson(tplUrl)]
+            : [fetchGraphJson(phoneUrl)]
+        );
+        const phoneRes = settled[0];
+        if (phoneRes.status === "rejected") {
+          throw phoneRes.reason;
+        }
+        const phoneData = phoneRes.value;
+        const wabaErr = hasWabaId && settled[1]?.status === "rejected" ? settled[1].reason : null;
+        let tplErr = hasWabaId && settled[2]?.status === "rejected" ? settled[2].reason : null;
+        const wabaData = settled[1]?.status === "fulfilled" ? settled[1].value : null;
+        const firstTplData = settled[2]?.status === "fulfilled" ? settled[2].value : null;
+
         const templateList = Array.isArray(firstTplData?.data) ? [...firstTplData.data] : [];
         const alertTplName = config.alertTemplateName || "salon_campaign_alert_v1";
         const alertTplLocale = config.alertTemplateLocale || "en";
@@ -407,25 +435,43 @@ function createMetaApi(config, deps = {}) {
           findTemplateHealth(templateList, config.ownerDigestTemplateName, config.ownerDigestTemplateLocale, "NOT_FOUND").status !== "NOT_FOUND" &&
           findTemplateHealth(templateList, alertTplName, alertTplLocale, "NOT_FOUND").status !== "NOT_FOUND";
 
-        let nextTplUrl = hasWabaId ? firstTplData?.paging?.next : null;
+        let nextTplUrl = hasWabaId && !tplErr ? firstTplData?.paging?.next : null;
         let tplPage = 1;
         while (
           typeof nextTplUrl === "string" &&
-          nextTplUrl.startsWith("https://") &&
+          (() => {
+            try {
+              const parsed = new URL(nextTplUrl);
+              return parsed.protocol === "https:" && parsed.hostname === "graph.facebook.com";
+            } catch (_) {
+              return false;
+            }
+          })() &&
           tplPage < MAX_TEMPLATE_PAGES &&
           !allConfiguredFound()
         ) {
-          const pageData = await fetchGraphJson(nextTplUrl);
-          if (Array.isArray(pageData?.data)) {
-            templateList.push(...pageData.data);
+          try {
+            const pageData = await fetchGraphJson(nextTplUrl);
+            if (Array.isArray(pageData?.data)) {
+              templateList.push(...pageData.data);
+            }
+            nextTplUrl = pageData?.paging?.next || null;
+            tplPage += 1;
+          } catch (pageErr) {
+            tplErr = pageErr;
+            break;
           }
-          nextTplUrl = pageData?.paging?.next || null;
-          tplPage += 1;
         }
+        const partialError = wabaErr || tplErr || null;
 
         const snapshot = {
-          graphReachable: true,
-          graphError: null,
+          graphReachable: !partialError,
+          graphError: partialError
+            ? {
+                code: Number(partialError.code) || null,
+                message: String(partialError.message || "Meta WABA/template Graph check failed").slice(0, 300),
+              }
+            : null,
           wabaIdConfigured: hasWabaId,
           checkedAt,
           cached: false,
@@ -441,7 +487,7 @@ function createMetaApi(config, deps = {}) {
             healthStatus: phoneData?.health_status?.can_send_message || "UNKNOWN",
             healthEntities: Array.isArray(phoneData?.health_status?.entities) ? phoneData.health_status.entities : [],
           },
-          waba: hasWabaId
+          waba: hasWabaId && wabaData
             ? {
                 id: wabaData?.id || config.wabaId,
                 name: wabaData?.name || null,
@@ -453,19 +499,19 @@ function createMetaApi(config, deps = {}) {
               templateList,
               config.marketingTemplateName,
               config.marketingTemplateLocale,
-              missingStatus
+              partialError ? "UNKNOWN" : missingStatus
             ),
             ownerDigest: findTemplateHealth(
               templateList,
               config.ownerDigestTemplateName,
               config.ownerDigestTemplateLocale,
-              missingStatus
+              partialError ? "UNKNOWN" : missingStatus
             ),
             alert: findTemplateHealth(
               templateList,
               alertTplName,
               alertTplLocale,
-              missingStatus
+              partialError ? "UNKNOWN" : missingStatus
             ),
           },
         };

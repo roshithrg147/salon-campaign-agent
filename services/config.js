@@ -1,6 +1,11 @@
 "use strict";
 
 const crypto = require("crypto");
+const {
+  DEFAULT_POSTER_WEIGHTING_MODE,
+  DEFAULT_POSTER_WEIGHTING_MIN_DELIVERED,
+  POSTER_WEIGHTING_MODES,
+} = require("./poster-optimizer");
 
 const IST_OFFSET_MS = 330 * 60 * 1000; // Asia/Kolkata UTC+05:30
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -182,7 +187,41 @@ function loadConfig(env = process.env, options = {}) {
   const nodeEnv = env.NODE_ENV || "development";
   const allowedOrigins = parseAllowedOrigins(env.APP_ORIGIN);
   const metaMarketingApiMode = (env.META_MARKETING_API_MODE || "standard").trim().toLowerCase();
+  const rawSyncInterval = env.SHEETS_SYNC_INTERVAL_MS;
+  let sheetsSyncIntervalMs = 15000;
+  if (rawSyncInterval !== undefined && rawSyncInterval !== null && String(rawSyncInterval).trim() !== "") {
+    const trimmedInterval = String(rawSyncInterval).trim();
+    const parsedInterval = Number(trimmedInterval);
+    if (!/^\d+$/.test(trimmedInterval) || !Number.isSafeInteger(parsedInterval) || parsedInterval < 1000) {
+      throw new ConfigStartupError(
+        ["SHEETS_SYNC_INTERVAL_MS"],
+        `SHEETS_SYNC_INTERVAL_MS must be an integer >= 1000 ms (got '${trimmedInterval}')`
+      );
+    }
+    sheetsSyncIntervalMs = parsedInterval;
+  }
   const metaTemplateTtlSeconds = parseMetaTemplateTtl(env.META_TEMPLATE_TTL_SECONDS);
+  const posterWeightingMode = (env.POSTER_WEIGHTING_MODE || DEFAULT_POSTER_WEIGHTING_MODE).trim().toLowerCase();
+  const rawMinDelivered = env.POSTER_WEIGHTING_MIN_DELIVERED;
+  let posterWeightingMinDelivered = DEFAULT_POSTER_WEIGHTING_MIN_DELIVERED;
+  if (rawMinDelivered !== undefined && rawMinDelivered !== null && String(rawMinDelivered).trim() !== "") {
+    const trimmedMin = String(rawMinDelivered).trim();
+    const parsedMin = Number(trimmedMin);
+    if (!/^\d+$/.test(trimmedMin) || !Number.isSafeInteger(parsedMin) || parsedMin < 1) {
+      throw new ConfigStartupError(
+        ["POSTER_WEIGHTING_MIN_DELIVERED"],
+        `POSTER_WEIGHTING_MIN_DELIVERED must be a safe positive integer >= 1 (got '${trimmedMin}')`
+      );
+    }
+    posterWeightingMinDelivered = parsedMin;
+  }
+
+  if (!POSTER_WEIGHTING_MODES.has(posterWeightingMode)) {
+    throw new ConfigStartupError(
+      ["POSTER_WEIGHTING_MODE"],
+      `POSTER_WEIGHTING_MODE must be 'thompson' or 'round_robin' (got '${posterWeightingMode}')`
+    );
+  }
 
   if (metaMarketingApiMode !== "standard" && metaMarketingApiMode !== "mm_lite") {
     throw new ConfigStartupError(
@@ -226,6 +265,8 @@ function loadConfig(env = process.env, options = {}) {
     metaGraphApiVersion: (env.META_GRAPH_API_VERSION || "v21.0").trim(),
     metaMarketingApiMode,
     metaTemplateTtlSeconds,
+    posterWeightingMode,
+    posterWeightingMinDelivered,
     wabaId: (env.WABA_ID || "").trim(),
     phoneNumberId: (env.PHONE_NUMBER_ID || "").trim(),
     accessToken: (env.ACCESS_TOKEN || "").trim(),
@@ -263,7 +304,7 @@ function loadConfig(env = process.env, options = {}) {
     nvidiaVisionModel: (env.NVIDIA_VISION_MODEL || "meta/llama-3.2-11b-vision-instruct").trim(),
 
     sheetsSyncLoopEnabled: env.SHEETS_SYNC_LOOP !== "off",
-    sheetsSyncIntervalMs: Number(env.SHEETS_SYNC_INTERVAL_MS || 15000),
+    sheetsSyncIntervalMs,
   });
 }
 

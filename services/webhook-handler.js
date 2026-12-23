@@ -81,9 +81,27 @@ function mapMetaWebhookStatus(rawStatus) {
   return null;
 }
 
+function normalizeWebhookPhoneE164(raw) {
+  const direct = normalizeIndianMobileE164(raw);
+  if (direct.valid) return direct;
+  if (raw === null || raw === undefined) return direct;
+  const stripped = String(raw).trim().replace(/[\s\-().]+/g, "");
+  if (/^[1-9]\d{9,14}$/.test(stripped) && !stripped.startsWith("91") && !(stripped.length === 10 && /^[6-9]/.test(stripped))) {
+    return normalizeIndianMobileE164(`+${stripped}`);
+  }
+  return direct;
+}
+
 function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync }) {
-  async function claimDedupEvent(dedupKey, eventType, payload, { wamid = null, customerPhone = null } = {}) {
-    const res = await db.query(
+  async function withOptionalTx(fn) {
+    if (typeof db.withTransaction === "function") {
+      return db.withTransaction(fn);
+    }
+    return fn(db);
+  }
+
+  async function claimDedupEvent(dedupKey, eventType, payload, { wamid = null, customerPhone = null } = {}, queryable = db) {
+    const res = await queryable.query(
       `INSERT INTO campaign_events (salon_id, dedup_key, event_type, wamid, customer_phone, payload)
        VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (salon_id, dedup_key) DO NOTHING
@@ -93,9 +111,47 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
     return Boolean(res.rows && res.rows.length > 0);
   }
 
+  async function pauseCampaignOnCircuitTrip({ campaignId, reason, errorCode = null, dedupKey, payload = {}, nowMs = Date.now() }) {
+    try {
+      await campaignWorker.setCampaignStatus({
+        campaignId,
+        status: "PAUSED",
+        pauseReason: reason,
+        nowMs,
+      });
+    } catch (err) {
+      if (err?.statusCode === 409) {
+        return false;
+      }
+      throw err;
+    }
+    await campaignWorker.notifyOwnerOnPause?.({
+      campaignId,
+      reason,
+      errorCode,
+      nowMs,
+    });
+    if (dedupKey) {
+      await claimDedupEvent(dedupKey, "CIRCUIT_TRIP", payload);
+    }
+    return true;
+  }
+
   async function evaluateCircuitBreaker(campaignId, nowMs = Date.now()) {
     if (!campaignId) return false;
     const todayIst = getIstTodayIso(nowMs);
+
+    const campRes = await db.query(
+      `SELECT status, circuit_reset_at
+       FROM campaigns
+       WHERE salon_id = $1 AND id = $2`,
+      [config.salonId, campaignId]
+    );
+    const camp = campRes.rows?.[0];
+    if (!camp || camp.status !== "ACTIVE") {
+      return false;
+    }
+    const resetCutoffIso = camp.circuit_reset_at ? new Date(camp.circuit_reset_at).toISOString() : null;
 
     const statsRes = await db.query(
       `SELECT
@@ -103,8 +159,11 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
          COUNT(*) FILTER (WHERE status = 'FAILED' AND COALESCE(meta_error_detail, '') != 'OPTED_OUT_PRE_SEND')::int AS hard_fails,
          COUNT(*) FILTER (WHERE reply_class = 'OPTED_OUT')::int AS opt_outs
        FROM campaign_dispatches
-       WHERE salon_id = $1 AND campaign_id = $2 AND ist_send_date = $3`,
-      [config.salonId, campaignId, todayIst]
+       WHERE salon_id = $1
+         AND campaign_id = $2
+         AND ist_send_date = $3
+         AND ($4::timestamptz IS NULL OR created_at >= $4::timestamptz)`,
+      [config.salonId, campaignId, todayIst, resetCutoffIso]
     );
     const row = statsRes.rows?.[0];
     if (!row) return false;
@@ -121,25 +180,20 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
     }
 
     if (tripReason) {
-      await campaignWorker.setCampaignStatus({
-        campaignId,
-        status: "PAUSED",
-        pauseReason: tripReason,
-      });
-      await campaignWorker.notifyOwnerOnPause?.({
+      return pauseCampaignOnCircuitTrip({
         campaignId,
         reason: tripReason,
         errorCode: null,
+        dedupKey: `circuit:rolling:${campaignId}:${todayIst}:${optOuts}:${hardFails}`,
+        payload: {
+          campaignId,
+          tripReason,
+          attempts,
+          hardFails,
+          optOuts,
+        },
         nowMs,
       });
-      await claimDedupEvent(`circuit:rolling:${campaignId}:${todayIst}:${optOuts}:${hardFails}`, "CIRCUIT_TRIP", {
-        campaignId,
-        tripReason,
-        attempts,
-        hardFails,
-        optOuts,
-      });
-      return true;
     }
     return false;
   }
@@ -159,10 +213,10 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
     return false;
   }
 
-  async function applyMonotonicStatusUpdate(tableName, rowId, mapped) {
+  async function applyMonotonicStatusUpdate(tableName, rowId, mapped, queryable = db) {
     const nextIsTerminal = TERMINAL_ERROR_STATUSES.has(mapped.status);
     const nextRank = STATUS_RANK[mapped.status] ?? 99;
-    const res = await db.query(
+    const res = await queryable.query(
       `UPDATE ${tableName}
        SET status = $2,
            meta_error_code = COALESCE($3, meta_error_code),
@@ -190,49 +244,112 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
     return res.rows || [];
   }
 
-  async function reconcileByRecipientId({ tableName, phoneCol, wamid, rawRecipientId }) {
+  async function lookupByWamid(wamid, queryable = db) {
+    const dispRes = await queryable.query(
+      `SELECT id, campaign_id, customer_phone, status, wamid
+       FROM campaign_dispatches
+       WHERE salon_id = $1 AND wamid = $2`,
+      [config.salonId, wamid]
+    );
+    if (dispRes.rows?.[0]) {
+      return { dispatch: dispRes.rows[0], testSend: null };
+    }
+    const testRes = await queryable.query(
+      `SELECT id, campaign_id, recipient_phone, status, wamid
+       FROM campaign_test_sends
+       WHERE salon_id = $1 AND wamid = $2`,
+      [config.salonId, wamid]
+    );
+    return { dispatch: null, testSend: testRes.rows?.[0] || null };
+  }
+
+  async function reconcileByRecipientId({ wamid, rawRecipientId, nowMs = Date.now() }) {
     if (!rawRecipientId) return null;
-    const norm = normalizeIndianMobileE164(rawRecipientId);
+    const norm = normalizeWebhookPhoneE164(rawRecipientId);
     if (!norm.valid) return null;
 
-    const recRes = await db.query(
-      `SELECT id, campaign_id, ${phoneCol} AS phone, status, wamid
-       FROM ${tableName}
-       WHERE salon_id = $1
-         AND ${phoneCol} = $2
-         AND wamid IS NULL
-         AND status IN ('SENDING', 'SENDING_UNKNOWN')
-         AND created_at > NOW() - INTERVAL '24 hours'
-       ORDER BY created_at DESC
-       LIMIT 2`,
-      [config.salonId, norm.phoneE164]
-    );
-    const candidates = recRes.rows || [];
-    if (candidates.length === 0) return null;
-    if (candidates.length > 1) {
+    const cutoffIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    const [dispRes, testRes] = await Promise.all([
+      db.query(
+        `SELECT id, campaign_id, customer_phone AS phone, status, wamid
+         FROM campaign_dispatches
+         WHERE salon_id = $1
+           AND customer_phone = $2
+           AND wamid IS NULL
+           AND status IN ('SENDING', 'SENDING_UNKNOWN')
+           AND created_at > $3::timestamptz
+         ORDER BY created_at DESC
+         LIMIT 2`,
+        [config.salonId, norm.phoneE164, cutoffIso]
+      ),
+      db.query(
+        `SELECT id, campaign_id, recipient_phone AS phone, status, wamid
+         FROM campaign_test_sends
+         WHERE salon_id = $1
+           AND recipient_phone = $2
+           AND wamid IS NULL
+           AND status IN ('SENDING', 'SENDING_UNKNOWN')
+           AND created_at > $3::timestamptz
+         ORDER BY created_at DESC
+         LIMIT 2`,
+        [config.salonId, norm.phoneE164, cutoffIso]
+      ),
+    ]);
+
+    const dispRows = dispRes.rows || [];
+    const testRows = testRes.rows || [];
+    const totalCandidates = dispRows.length + testRows.length;
+    if (totalCandidates === 0) return null;
+
+    if (totalCandidates > 1) {
+      const table = dispRows.length > 0 && testRows.length > 0
+        ? "cross_table"
+        : dispRows.length > 0
+          ? "campaign_dispatches"
+          : "campaign_test_sends";
       logEvent("warn", "ambiguous_recipient_id_reconciliation", {
         salonId: config.salonId,
-        table: tableName,
-        candidateCount: candidates.length,
+        table,
+        candidateCount: totalCandidates,
         wamid,
         maskedPhone: maskPhone(norm.phoneE164),
       });
       return null;
     }
 
-    const row = candidates[0];
-    const phone = row.phone || row.customer_phone || row.recipient_phone || null;
-    await db.query(
-      `UPDATE ${tableName} SET wamid = $2, updated_at = NOW() WHERE id = $1 AND wamid IS NULL`,
-      [row.id, wamid]
-    );
-    logEvent("info", tableName === "campaign_test_sends" ? "test_send_reconciled_unknown_wamid" : "dispatch_reconciled_unknown_wamid", {
+    const isTestSend = testRows.length === 1;
+    const row = isTestSend ? testRows[0] : dispRows[0];
+    const tableName = isTestSend ? "campaign_test_sends" : "campaign_dispatches";
+    const phone = row.phone || row.customer_phone || row.recipient_phone || norm.phoneE164;
+
+    let claimRes;
+    try {
+      claimRes = await db.query(
+        `UPDATE ${tableName}
+         SET wamid = $2, updated_at = NOW()
+         WHERE id = $1 AND wamid IS NULL
+         RETURNING id`,
+        [row.id, wamid]
+      );
+    } catch (err) {
+      if (err?.code === "23505") {
+        return null;
+      }
+      throw err;
+    }
+    if (!claimRes.rows || claimRes.rows.length === 0) {
+      return null;
+    }
+
+    logEvent("info", isTestSend ? "test_send_reconciled_unknown_wamid" : "dispatch_reconciled_unknown_wamid", {
       dispatchId: row.id,
       table: tableName,
       wamid,
       maskedPhone: maskPhone(phone),
     });
-    return { ...row, phone };
+    return isTestSend
+      ? { dispatch: null, testSend: { ...row, recipient_phone: phone, wamid } }
+      : { dispatch: { ...row, customer_phone: phone, wamid }, testSend: null };
   }
 
   async function handleStatusUpdate(rawStatus, nowMs = Date.now()) {
@@ -241,52 +358,21 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
     if (!wamid || !mapped) return { ignored: true };
 
     const dedupKey = `st:${wamid}:${rawStatus.status}:${rawStatus.timestamp || "0"}`;
-    const isNew = await claimDedupEvent(dedupKey, "STATUS_UPDATE", rawStatus, { wamid });
-    if (!isNew) return { duplicate: true };
-
-    // 4-step lookup order: (1) dispatches wamid -> (2) test_sends wamid -> (3) dispatches recipient_id -> (4) test_sends recipient_id
-    let dispatch = null;
-    let testSend = null;
-
-    const dispRes = await db.query(
-      `SELECT id, campaign_id, customer_phone, status, wamid
-       FROM campaign_dispatches
-       WHERE salon_id = $1 AND wamid = $2`,
-      [config.salonId, wamid]
-    );
-    dispatch = dispRes.rows?.[0] || null;
-
-    if (!dispatch) {
-      const testRes = await db.query(
-        `SELECT id, campaign_id, recipient_phone, status, wamid
-         FROM campaign_test_sends
-         WHERE salon_id = $1 AND wamid = $2`,
-        [config.salonId, wamid]
-      );
-      testSend = testRes.rows?.[0] || null;
-    }
+    let { dispatch, testSend } = await lookupByWamid(wamid);
 
     if (!dispatch && !testSend) {
-      const recDisp = await reconcileByRecipientId({
-        tableName: "campaign_dispatches",
-        phoneCol: "customer_phone",
+      const reconciled = await reconcileByRecipientId({
         wamid,
         rawRecipientId: rawStatus.recipient_id,
+        nowMs,
       });
-      if (recDisp) {
-        dispatch = { ...recDisp, customer_phone: recDisp.phone };
-      }
-    }
-
-    if (!dispatch && !testSend) {
-      const recTest = await reconcileByRecipientId({
-        tableName: "campaign_test_sends",
-        phoneCol: "recipient_phone",
-        wamid,
-        rawRecipientId: rawStatus.recipient_id,
-      });
-      if (recTest) {
-        testSend = { ...recTest, recipient_phone: recTest.phone };
+      if (reconciled) {
+        dispatch = reconciled.dispatch;
+        testSend = reconciled.testSend;
+      } else {
+        const retryLookup = await lookupByWamid(wamid);
+        dispatch = retryLookup.dispatch;
+        testSend = retryLookup.testSend;
       }
     }
 
@@ -294,15 +380,51 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
       return { unmatched: true, wamid };
     }
 
-    if (testSend) {
-      if (isStaleTransition(testSend.status, mapped.status)) {
-        return { stale: true, isTestSend: true, currentStatus: testSend.status, nextStatus: mapped.status };
-      }
-      const updatedTestRows = await applyMonotonicStatusUpdate("campaign_test_sends", testSend.id, mapped);
-      if (updatedTestRows.length === 0) {
-        return { stale: true, isTestSend: true, currentStatus: testSend.status, nextStatus: mapped.status };
+    const nowIso = new Date(nowMs).toISOString();
+    const txResult = await withOptionalTx(async (tx) => {
+      const isNew = await claimDedupEvent(dedupKey, "STATUS_UPDATE", rawStatus, { wamid }, tx);
+      if (!isNew) return { duplicate: true };
+
+      if (testSend) {
+        if (isStaleTransition(testSend.status, mapped.status)) {
+          return { stale: true, isTestSend: true, currentStatus: testSend.status, nextStatus: mapped.status };
+        }
+        const updatedTestRows = await applyMonotonicStatusUpdate("campaign_test_sends", testSend.id, mapped, tx);
+        if (updatedTestRows.length === 0) {
+          return { stale: true, isTestSend: true, currentStatus: testSend.status, nextStatus: mapped.status };
+        }
+        return { outcome: "updated", isTestSend: true, nextStatus: mapped.status };
       }
 
+      const currentStatus = dispatch.status;
+      const nextStatus = mapped.status;
+      if (isStaleTransition(currentStatus, nextStatus)) {
+        return { stale: true, currentStatus, nextStatus };
+      }
+
+      const updatedRows = await applyMonotonicStatusUpdate("campaign_dispatches", dispatch.id, mapped, tx);
+      if (updatedRows.length === 0) {
+        return { stale: true, currentStatus, nextStatus };
+      }
+
+      if (nextStatus === "ACCEPTED" || nextStatus === "DELIVERED" || nextStatus === "READ") {
+        await tx.query(
+          `UPDATE campaign_contacts
+           SET last_contacted_at = COALESCE(last_contacted_at, $3::timestamptz),
+               updated_at = NOW()
+           WHERE salon_id = $1 AND phone_e164 = $2`,
+          [config.salonId, dispatch.customer_phone, nowIso]
+        );
+      }
+
+      return { outcome: "updated", isTestSend: false, currentStatus, nextStatus };
+    });
+
+    if (txResult.duplicate || txResult.stale) {
+      return txResult;
+    }
+
+    if (txResult.isTestSend) {
       if (mapped.status === "HELD_FOR_QUALITY" || (mapped.errorCode && FATAL_TEMPLATE_ERRORS.has(mapped.errorCode))) {
         const activeRes = await db.query(
           `SELECT id FROM campaigns WHERE salon_id = $1 AND status = 'ACTIVE' LIMIT 1`,
@@ -314,63 +436,42 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
             mapped.status === "HELD_FOR_QUALITY"
               ? "Circuit breaker: Meta held_for_quality_assessment pacing triggered on test-send"
               : `Circuit breaker: Meta webhook fatal error ${mapped.errorCode} (${mapped.errorDetail}) on test-send`;
-          await campaignWorker.setCampaignStatus({
-            campaignId: activeCampaign.id,
-            status: "PAUSED",
-            pauseReason: reason,
-          });
-          await campaignWorker.notifyOwnerOnPause?.({
+          const tripped = await pauseCampaignOnCircuitTrip({
             campaignId: activeCampaign.id,
             reason,
             errorCode: mapped.errorCode,
+            dedupKey: `circuit:test_webhook:${testSend.id}:${mapped.status}`,
+            payload: { campaignId: activeCampaign.id, reason },
             nowMs,
           });
-          await claimDedupEvent(`circuit:test_webhook:${testSend.id}:${mapped.status}`, "CIRCUIT_TRIP", {
-            campaignId: activeCampaign.id,
-            reason,
-          });
-          return { updated: true, isTestSend: true, nextStatus: mapped.status, circuitTripped: true };
+          if (tripped) {
+            return { updated: true, isTestSend: true, nextStatus: mapped.status, circuitTripped: true };
+          }
         }
       }
 
       return { updated: true, isTestSend: true, nextStatus: mapped.status };
     }
 
-    const currentStatus = dispatch.status;
-    const nextStatus = mapped.status;
-    if (isStaleTransition(currentStatus, nextStatus)) {
-      return { stale: true, currentStatus, nextStatus };
-    }
-
-    const updatedRows = await applyMonotonicStatusUpdate("campaign_dispatches", dispatch.id, mapped);
-    if (updatedRows.length === 0) {
-      return { stale: true, currentStatus, nextStatus };
-    }
-
     if (sheetsSync) await sheetsSync.enqueueSync(dispatch.customer_phone);
 
-    // Immediate circuit breaker on held_for_quality_assessment or fatal template/auth/billing error codes
+    const nextStatus = txResult.nextStatus;
     if (nextStatus === "HELD_FOR_QUALITY" || (mapped.errorCode && FATAL_TEMPLATE_ERRORS.has(mapped.errorCode))) {
       const reason =
         nextStatus === "HELD_FOR_QUALITY"
           ? "Circuit breaker: Meta held_for_quality_assessment pacing triggered"
           : `Circuit breaker: Meta webhook fatal error ${mapped.errorCode} (${mapped.errorDetail})`;
-      await campaignWorker.setCampaignStatus({
-        campaignId: dispatch.campaign_id,
-        status: "PAUSED",
-        pauseReason: reason,
-      });
-      await campaignWorker.notifyOwnerOnPause?.({
+      const tripped = await pauseCampaignOnCircuitTrip({
         campaignId: dispatch.campaign_id,
         reason,
         errorCode: mapped.errorCode,
+        dedupKey: `circuit:webhook:${dispatch.id}:${nextStatus}`,
+        payload: { campaignId: dispatch.campaign_id, reason },
         nowMs,
       });
-      await claimDedupEvent(`circuit:webhook:${dispatch.id}:${nextStatus}`, "CIRCUIT_TRIP", {
-        campaignId: dispatch.campaign_id,
-        reason,
-      });
-      return { updated: true, nextStatus, circuitTripped: true };
+      if (tripped) {
+        return { updated: true, nextStatus, circuitTripped: true };
+      }
     }
 
     await evaluateCircuitBreaker(dispatch.campaign_id, nowMs);
@@ -384,7 +485,7 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
       return { ignored: true };
     }
 
-    const norm = normalizeIndianMobileE164(rawMsg.from);
+    const norm = normalizeWebhookPhoneE164(rawMsg.from);
     if (!norm.valid) return { ignored: true, reason: "INVALID_SENDER" };
     const senderPhone = norm.phoneE164;
 
@@ -398,63 +499,118 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
         : classification === "NOT_INTERESTED"
           ? "INBOUND_NOT_INTERESTED"
           : "INBOUND_LEAD";
-    const isNew = await claimDedupEvent(dedupKey, eventType, rawMsg, {
-      wamid: msgId,
-      customerPhone: senderPhone,
-    });
-    if (!isNew) return { duplicate: true };
+    const cutoff30dIso = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
 
-    // Correlate dispatch: (1) exact Meta context.id === dispatch.wamid first, (2) fallback to latest delivered/accepted dispatch within 30d
-    let dispatch = null;
-    const contextWamid = rawMsg.context?.id || null;
-    if (contextWamid) {
-      const ctxRes = await db.query(
-        `SELECT id, campaign_id, poster_id, customer_phone, handoff_sent_at
-         FROM campaign_dispatches
-         WHERE salon_id = $1 AND wamid = $2`,
-        [config.salonId, contextWamid]
-      );
-      dispatch = ctxRes.rows?.[0] || null;
-    }
+    const txOutcome = await withOptionalTx(async (tx) => {
+      const isNew = await claimDedupEvent(dedupKey, eventType, rawMsg, {
+        wamid: msgId,
+        customerPhone: senderPhone,
+      }, tx);
+      if (!isNew) return { duplicate: true };
 
-    if (!dispatch) {
-      const recentRes = await db.query(
-        `SELECT id, campaign_id, poster_id, customer_phone, handoff_sent_at
-         FROM campaign_dispatches
-         WHERE salon_id = $1
-           AND customer_phone = $2
-           AND status IN ('ACCEPTED', 'DELIVERED', 'READ')
-           AND created_at > NOW() - INTERVAL '30 days'
-         ORDER BY created_at DESC
-         LIMIT 1`,
+      let dispatch = null;
+      const contextWamid = rawMsg.context?.id || null;
+      if (contextWamid) {
+        const ctxRes = await tx.query(
+          `SELECT id, campaign_id, poster_id, customer_phone, reply_class, handoff_sent_at
+           FROM campaign_dispatches
+           WHERE salon_id = $1 AND wamid = $2`,
+          [config.salonId, contextWamid]
+        );
+        dispatch = ctxRes.rows?.[0] || null;
+      }
+
+      if (!dispatch) {
+        const recentRes = await tx.query(
+          `SELECT id, campaign_id, poster_id, customer_phone, reply_class, handoff_sent_at
+           FROM campaign_dispatches
+           WHERE salon_id = $1
+             AND customer_phone = $2
+             AND status IN ('ACCEPTED', 'DELIVERED', 'READ')
+             AND created_at > $3::timestamptz
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [config.salonId, senderPhone, cutoff30dIso]
+        );
+        dispatch = recentRes.rows?.[0] || null;
+      }
+
+      if (classification === "OPTED_OUT") {
+        await tx.query(
+          `INSERT INTO campaign_contacts (salon_id, phone_e164, display_name, opted_out, opted_out_at, last_reply_class, last_reply_text, updated_at)
+           VALUES ($1, $2, 'Valued Guest', TRUE, NOW(), 'OPTED_OUT', $3, NOW())
+           ON CONFLICT (salon_id, phone_e164) DO UPDATE
+           SET opted_out = TRUE,
+               opted_out_at = COALESCE(campaign_contacts.opted_out_at, NOW()),
+               last_reply_class = 'OPTED_OUT',
+               last_reply_text = EXCLUDED.last_reply_text,
+               updated_at = NOW()`,
+          [config.salonId, senderPhone, extracted.text.slice(0, 300)]
+        );
+
+        if (dispatch) {
+          await tx.query(
+            `UPDATE campaign_dispatches SET reply_class = 'OPTED_OUT', updated_at = NOW() WHERE id = $1`,
+            [dispatch.id]
+          );
+        }
+        return { mode: "OPTED_OUT", dispatch };
+      }
+
+      // Suppress replies from already opted-out contacts so they never flip to LEAD_GENERATED or get Aura links
+      const optCheckRes = await tx.query(
+        `SELECT opted_out FROM campaign_contacts WHERE salon_id = $1 AND phone_e164 = $2`,
         [config.salonId, senderPhone]
       );
-      dispatch = recentRes.rows?.[0] || null;
-    }
+      if (optCheckRes.rows?.[0]?.opted_out === true || dispatch?.reply_class === "OPTED_OUT") {
+        return { mode: "OPTED_OUT_SUPPRESSED", dispatch };
+      }
 
-    // 1. OPTED_OUT (applies to BOTH matched and unmatched senders!)
-    if (classification === "OPTED_OUT") {
-      await db.query(
-        `INSERT INTO campaign_contacts (salon_id, phone_e164, display_name, opted_out, opted_out_at, last_reply_class, last_reply_text, updated_at)
-         VALUES ($1, $2, 'Valued Guest', TRUE, NOW(), 'OPTED_OUT', $3, NOW())
-         ON CONFLICT (salon_id, phone_e164) DO UPDATE
-         SET opted_out = TRUE,
-             opted_out_at = COALESCE(campaign_contacts.opted_out_at, NOW()),
-             last_reply_class = 'OPTED_OUT',
-             last_reply_text = EXCLUDED.last_reply_text,
-             updated_at = NOW()`,
+      if (!dispatch) {
+        return { mode: "UNMATCHED" };
+      }
+
+      if (classification === "NOT_INTERESTED") {
+        await tx.query(
+          `UPDATE campaign_dispatches
+           SET reply_class = 'NOT_INTERESTED', lead_reply_text = $2, updated_at = NOW()
+           WHERE id = $1`,
+          [dispatch.id, extracted.text.slice(0, 300)]
+        );
+        await tx.query(
+          `UPDATE campaign_contacts
+           SET last_reply_class = 'NOT_INTERESTED', last_reply_text = $3, updated_at = NOW()
+           WHERE salon_id = $1 AND phone_e164 = $2`,
+          [config.salonId, senderPhone, extracted.text.slice(0, 300)]
+        );
+        return { mode: "NOT_INTERESTED", dispatch };
+      }
+
+      await tx.query(
+        `UPDATE campaign_dispatches
+         SET reply_class = 'LEAD_GENERATED',
+             lead_generated_at = COALESCE(lead_generated_at, NOW()),
+             lead_reply_text = $2,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [dispatch.id, extracted.text.slice(0, 300)]
+      );
+      await tx.query(
+        `UPDATE campaign_contacts
+         SET last_lead_at = NOW(),
+             last_reply_class = 'LEAD_GENERATED',
+             last_reply_text = $3,
+             updated_at = NOW()
+         WHERE salon_id = $1 AND phone_e164 = $2`,
         [config.salonId, senderPhone, extracted.text.slice(0, 300)]
       );
+      return { mode: "LEAD_GENERATED", dispatch };
+    });
 
-      if (dispatch) {
-        await db.query(
-          `UPDATE campaign_dispatches SET reply_class = 'OPTED_OUT', updated_at = NOW() WHERE id = $1`,
-          [dispatch.id]
-        );
-      }
+    if (txOutcome.duplicate) return { duplicate: true };
+
+    if (txOutcome.mode === "OPTED_OUT") {
       if (sheetsSync) await sheetsSync.enqueueSync(senderPhone);
-
-      // R3-1 fix: Send 1 polite opt-out confirmation inside the free 24h window
       try {
         await metaApi.sendTextReply({
           to: senderPhone,
@@ -466,55 +622,30 @@ function createWebhookHandler({ config, db, metaApi, campaignWorker, sheetsSync 
           error: err.message,
         });
       }
-
-      if (dispatch) {
-        await evaluateCircuitBreaker(dispatch.campaign_id, nowMs);
+      if (txOutcome.dispatch) {
+        await evaluateCircuitBreaker(txOutcome.dispatch.campaign_id, nowMs);
       }
-      return { classification: "OPTED_OUT", matched: Boolean(dispatch) };
+      return { classification: "OPTED_OUT", matched: Boolean(txOutcome.dispatch) };
     }
 
-    // Unmatched non-STOP reply: already logged in campaign_events, do NOT mark lead or spam
-    if (!dispatch) {
+    if (txOutcome.mode === "OPTED_OUT_SUPPRESSED") {
+      return {
+        classification: "OPTED_OUT_SUPPRESSED",
+        matched: Boolean(txOutcome.dispatch),
+        handoffSent: false,
+      };
+    }
+
+    if (txOutcome.mode === "UNMATCHED") {
       return { classification, matched: false };
     }
 
-    // 2. NOT_INTERESTED (Codex High #5: never misclassify as lead, never send Aura link)
-    if (classification === "NOT_INTERESTED") {
-      await db.query(
-        `UPDATE campaign_dispatches
-         SET reply_class = 'NOT_INTERESTED', lead_reply_text = $2, updated_at = NOW()
-         WHERE id = $1`,
-        [dispatch.id, extracted.text.slice(0, 300)]
-      );
-      await db.query(
-        `UPDATE campaign_contacts
-         SET last_reply_class = 'NOT_INTERESTED', last_reply_text = $3, updated_at = NOW()
-         WHERE salon_id = $1 AND phone_e164 = $2`,
-        [config.salonId, senderPhone, extracted.text.slice(0, 300)]
-      );
+    if (txOutcome.mode === "NOT_INTERESTED") {
       if (sheetsSync) await sheetsSync.enqueueSync(senderPhone);
       return { classification: "NOT_INTERESTED", matched: true, handoffSent: false };
     }
 
-    // 3. LEAD_GENERATED + EXP-1 Warm-Lead Auto-Handoff Reply (max 1 per dispatch)
-    await db.query(
-      `UPDATE campaign_dispatches
-       SET reply_class = 'LEAD_GENERATED',
-           lead_generated_at = COALESCE(lead_generated_at, NOW()),
-           lead_reply_text = $2,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [dispatch.id, extracted.text.slice(0, 300)]
-    );
-    await db.query(
-      `UPDATE campaign_contacts
-       SET last_lead_at = NOW(),
-           last_reply_class = 'LEAD_GENERATED',
-           last_reply_text = $3,
-           updated_at = NOW()
-       WHERE salon_id = $1 AND phone_e164 = $2`,
-      [config.salonId, senderPhone, extracted.text.slice(0, 300)]
-    );
+    const dispatch = txOutcome.dispatch;
     if (sheetsSync) await sheetsSync.enqueueSync(senderPhone);
 
     // Atomic guard: send at most ONE Aura booking handoff reply per dispatch
@@ -624,6 +755,7 @@ module.exports = {
   STATUS_RANK,
   OPT_OUT_REGEX,
   NOT_INTERESTED_REGEX,
+  normalizeWebhookPhoneE164,
   classifyInboundReply,
   extractInboundMessageContent,
   mapMetaWebhookStatus,

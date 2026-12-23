@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const { loadConfig, getIstTodayIso } = require("../services/config");
-const { classifyInboundReply, createWebhookHandler } = require("../services/webhook-handler");
+const { classifyInboundReply, normalizeWebhookPhoneE164, createWebhookHandler } = require("../services/webhook-handler");
 
 function makeConfig() {
   return loadConfig(
@@ -20,7 +20,7 @@ function makeConfig() {
 
 function createWebhookMockDb(nowMs) {
   const state = {
-    campaigns: [{ id: "camp_1", salon_id: "salon_test", status: "ACTIVE", pause_reason: null }],
+    campaigns: [{ id: "camp_1", salon_id: "salon_test", status: "ACTIVE", pause_reason: null, circuit_reset_at: null }],
     contacts: [
       { salon_id: "salon_test", phone_e164: "+919876543210", opted_out: false, last_reply_class: null },
       { salon_id: "salon_test", phone_e164: "+919876543211", opted_out: false, last_reply_class: null },
@@ -97,44 +97,62 @@ function createWebhookMockDb(nowMs) {
       return { rows: c ? [{ id: c.id }] : [] };
     }
 
+    if (s.startsWith("SELECT status, circuit_reset_at FROM campaigns WHERE salon_id = $1 AND id = $2")) {
+      const c = state.campaigns.find((x) => x.salon_id === params[0] && x.id === params[1]);
+      return { rows: c ? [{ status: c.status, circuit_reset_at: c.circuit_reset_at || null }] : [] };
+    }
+
+    if (s.startsWith("SELECT opted_out FROM campaign_contacts WHERE salon_id = $1 AND phone_e164 = $2")) {
+      const c = state.contacts.find((x) => x.salon_id === params[0] && x.phone_e164 === params[1]);
+      return { rows: c ? [{ opted_out: Boolean(c.opted_out) }] : [] };
+    }
+
     if (s.includes("FROM campaign_dispatches WHERE salon_id = $1") && s.includes("AND wamid IS NULL AND status IN ('SENDING', 'SENDING_UNKNOWN')")) {
+      const cutoffMs = params[2] ? new Date(params[2]).getTime() : 0;
       const rows = state.dispatches
         .filter(
           (x) =>
             x.salon_id === params[0] &&
             x.customer_phone === params[1] &&
             x.wamid === null &&
-            (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+            (x.status === "SENDING" || x.status === "SENDING_UNKNOWN") &&
+            new Date(x.created_at || 0).getTime() > cutoffMs
         )
+        .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
         .slice(0, 2)
         .map((x) => ({ ...x, phone: x.customer_phone }));
       return { rows };
     }
 
     if (s.startsWith("UPDATE campaign_dispatches SET wamid = $2")) {
-      const d = state.dispatches.find((x) => x.id === params[0]);
-      if (d && d.wamid === null) d.wamid = params[1];
-      return { rows: [] };
+      const d = state.dispatches.find((x) => x.id === params[0] && x.wamid === null);
+      if (!d) return { rows: [] };
+      d.wamid = params[1];
+      return { rows: [{ id: d.id }] };
     }
 
     if (s.includes("FROM campaign_test_sends WHERE salon_id = $1") && s.includes("AND wamid IS NULL AND status IN ('SENDING', 'SENDING_UNKNOWN')")) {
+      const cutoffMs = params[2] ? new Date(params[2]).getTime() : 0;
       const rows = state.testSends
         .filter(
           (x) =>
             x.salon_id === params[0] &&
             x.recipient_phone === params[1] &&
             x.wamid === null &&
-            (x.status === "SENDING" || x.status === "SENDING_UNKNOWN")
+            (x.status === "SENDING" || x.status === "SENDING_UNKNOWN") &&
+            new Date(x.created_at || 0).getTime() > cutoffMs
         )
+        .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
         .slice(0, 2)
         .map((x) => ({ ...x, phone: x.recipient_phone }));
       return { rows };
     }
 
     if (s.startsWith("UPDATE campaign_test_sends SET wamid = $2")) {
-      const t = state.testSends.find((x) => x.id === params[0]);
-      if (t && t.wamid === null) t.wamid = params[1];
-      return { rows: [] };
+      const t = state.testSends.find((x) => x.id === params[0] && x.wamid === null);
+      if (!t) return { rows: [] };
+      t.wamid = params[1];
+      return { rows: [{ id: t.id }] };
     }
 
     if (s.startsWith("UPDATE campaign_test_sends SET status = $2")) {
@@ -170,13 +188,25 @@ function createWebhookMockDb(nowMs) {
     }
 
     if (s.includes("AND status IN ('ACCEPTED', 'DELIVERED', 'READ')")) {
-      const d = state.dispatches.find(
-        (x) =>
-          x.salon_id === params[0] &&
-          x.customer_phone === params[1] &&
-          ["ACCEPTED", "DELIVERED", "READ"].includes(x.status)
-      );
-      return { rows: d ? [{ ...d }] : [] };
+      const cutoffMs = params[2] ? new Date(params[2]).getTime() : 0;
+      const matches = state.dispatches
+        .filter(
+          (x) =>
+            x.salon_id === params[0] &&
+            x.customer_phone === params[1] &&
+            ["ACCEPTED", "DELIVERED", "READ"].includes(x.status) &&
+            new Date(x.created_at || 0).getTime() > cutoffMs
+        )
+        .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+      return { rows: matches.length ? [{ ...matches[0] }] : [] };
+    }
+
+    if (s.startsWith("UPDATE campaign_contacts SET last_contacted_at = COALESCE(last_contacted_at")) {
+      const c = state.contacts.find((x) => x.salon_id === params[0] && x.phone_e164 === params[1]);
+      if (c && !c.last_contacted_at) {
+        c.last_contacted_at = params[2];
+      }
+      return { rows: [] };
     }
 
     if (s.startsWith("INSERT INTO campaign_contacts")) {
@@ -244,8 +274,13 @@ function createWebhookMockDb(nowMs) {
     }
 
     if (s.includes("COUNT(*) FILTER (WHERE reply_class = 'OPTED_OUT')::int AS opt_outs")) {
+      const resetMs = params[3] ? new Date(params[3]).getTime() : null;
       const todays = state.dispatches.filter(
-        (d) => d.salon_id === params[0] && d.campaign_id === params[1] && d.ist_send_date === params[2]
+        (d) =>
+          d.salon_id === params[0] &&
+          d.campaign_id === params[1] &&
+          d.ist_send_date === params[2] &&
+          (resetMs === null || new Date(d.created_at || 0).getTime() >= resetMs)
       );
       return {
         rows: [
@@ -261,7 +296,23 @@ function createWebhookMockDb(nowMs) {
     return { rows: [] };
   }
 
-  return { state, query };
+  const mockDb = { state, query };
+  mockDb.withTransaction = async function withTransaction(fn) {
+    const snap = JSON.stringify(state);
+    try {
+      return await fn({ query: (...args) => mockDb.query(...args) });
+    } catch (err) {
+      const restored = JSON.parse(snap);
+      state.campaigns = restored.campaigns;
+      state.contacts = restored.contacts;
+      state.dispatches = restored.dispatches;
+      state.testSends = restored.testSends;
+      state.events = restored.events;
+      throw err;
+    }
+  };
+
+  return mockDb;
 }
 
 test("3-way inbound classifier separates OPTED_OUT, NOT_INTERESTED, and LEAD_GENERATED accurately", () => {
@@ -512,4 +563,179 @@ test("Test-send isolation vs ACTIVE campaign pause on 131042, 131026 non-fatal e
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].errorCode, 131042);
   assert.equal(syncs.some((p) => p === "+919876500010"), false);
+});
+
+test("Phase 3.4: Webhook TTL boundaries (24h reconcile & 30d inbound), TX dedup rollback, watermark resume, opt-out suppression & international E.164", async () => {
+  const nowMs = Date.now();
+  const config = loadConfig({ SALON_ID: "salon_test", PHONE_NUMBER_ID: "PN_CAMP", WABA_ID: "WABA_CAMP", AURA_BOOKING_PHONE: "919999888877" }, { skipValidation: true });
+  const db = createWebhookMockDb(nowMs);
+  db.state.dispatches = [];
+  db.state.contacts = [
+    { salon_id: "salon_test", phone_e164: "+919876543210", opted_out: false, last_reply_class: null, last_contacted_at: null },
+    { salon_id: "salon_test", phone_e164: "+919876543211", opted_out: false, last_reply_class: null, last_contacted_at: null },
+    { salon_id: "salon_test", phone_e164: "+919876543212", opted_out: true, last_reply_class: "OPTED_OUT", last_contacted_at: null },
+    { salon_id: "salon_test", phone_e164: "+447911123456", opted_out: false, last_reply_class: null, last_contacted_at: null },
+  ];
+
+  // 1. E.164 normalization without '+' preserves valid international Meta phones while rejecting landlines/short numbers
+  assert.equal(normalizeWebhookPhoneE164("447911123456").phoneE164, "+447911123456");
+  assert.equal(normalizeWebhookPhoneE164("14155551234").phoneE164, "+14155551234");
+  assert.equal(normalizeWebhookPhoneE164("0221234567").valid, false);
+  assert.equal(normalizeWebhookPhoneE164("12345").valid, false);
+  assert.equal(normalizeWebhookPhoneE164("911234567890").valid, false);
+
+  const pauses = [];
+  const replies = [];
+  const handler = createWebhookHandler({
+    config,
+    db,
+    metaApi: { sendTextReply: async (r) => { replies.push(r); return { ok: true }; } },
+    campaignWorker: {
+      setCampaignStatus: async ({ campaignId, status, pauseReason, nowMs: ts }) => {
+        const c = db.state.campaigns.find((x) => x.id === campaignId);
+        if (c.status === "PAUSED" && status === "PAUSED") {
+          const e = new Error("Already paused");
+          e.statusCode = 409;
+          throw e;
+        }
+        c.status = status;
+        c.pause_reason = pauseReason;
+        if (status === "ACTIVE") c.circuit_reset_at = new Date(ts || nowMs).toISOString();
+        pauses.push({ campaignId, status, pauseReason });
+      },
+      notifyOwnerOnPause: async () => {},
+    },
+    sheetsSync: { enqueueSync: async () => {} },
+  });
+
+  // 2. 24h reconciliation TTL boundary: >24h excluded, <=24h reconciled + sets last_contacted_at
+  db.state.dispatches.push(
+    { id: "d_old", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+919876543210", status: "SENDING_UNKNOWN", wamid: null, created_at: new Date(nowMs - (24 * 3600 + 60) * 1000).toISOString() },
+    { id: "d_fresh", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+919876543211", status: "SENDING_UNKNOWN", wamid: null, created_at: new Date(nowMs - (23 * 3600 + 50 * 60) * 1000).toISOString() }
+  );
+  const oldRec = await handler.handleStatusUpdate({ id: "w_old_miss", status: "delivered", recipient_id: "919876543210", timestamp: "100" }, nowMs);
+  assert.equal(oldRec.unmatched, true);
+  // Unmatched webhook did NOT pollute dedup events
+  assert.equal(db.state.events.length, 0);
+
+  const freshRec = await handler.handleStatusUpdate({ id: "w_fresh_ok", status: "delivered", recipient_id: "919876543211", timestamp: "101" }, nowMs);
+  assert.equal(freshRec.updated, true);
+  assert.equal(db.state.dispatches[1].wamid, "w_fresh_ok");
+  assert.ok(db.state.contacts[1].last_contacted_at);
+
+  // 3. Transient DB error inside TX rolls back claimDedupEvent so retry succeeds
+  let failOnce = true;
+  const origQuery = db.query;
+  db.query = async (sql, params) => {
+    if (failOnce && sql.replace(/\s+/g, " ").includes("UPDATE campaign_dispatches SET status = $2")) {
+      failOnce = false;
+      throw new Error("transient DB failure");
+    }
+    return origQuery(sql, params);
+  };
+  await assert.rejects(() => handler.handleStatusUpdate({ id: "w_fresh_ok", status: "read", timestamp: "102" }, nowMs));
+  db.query = origQuery;
+  const retryAfterRollback = await handler.handleStatusUpdate({ id: "w_fresh_ok", status: "read", timestamp: "102" }, nowMs);
+  assert.equal(retryAfterRollback.updated, true);
+  assert.equal(db.state.dispatches[1].status, "READ");
+
+  // 4. Cross-table recipient_id ambiguity (same phone open in dispatches & testSends) refuses guess
+  db.state.dispatches.push({ id: "d_dup", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+447911123456", status: "SENDING", wamid: null, created_at: new Date(nowMs - 1000).toISOString() });
+  db.state.testSends.push({ id: "t_dup", salon_id: "salon_test", campaign_id: "camp_1", recipient_phone: "+447911123456", status: "SENDING", wamid: null, created_at: new Date(nowMs - 500).toISOString() });
+  const crossAmbig = await handler.handleStatusUpdate({ id: "w_cross", status: "delivered", recipient_id: "447911123456", timestamp: "103" }, nowMs);
+  assert.equal(crossAmbig.unmatched, true);
+
+  // 5. Inbound 30d TTL boundary (>30d unmatched, 29d matched)
+  db.state.dispatches.push(
+    { id: "d_31d", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+919876543210", status: "DELIVERED", wamid: "w_31d", reply_class: null, handoff_sent_at: null, created_at: new Date(nowMs - 31 * 24 * 3600 * 1000).toISOString() }
+  );
+  const in31d = await handler.handleInboundMessage({ id: "in_31d", from: "919876543210", type: "text", text: { body: "Interested!" } }, nowMs);
+  assert.equal(in31d.matched, false);
+
+  db.state.dispatches.push(
+    { id: "d_29d", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+919876543210", status: "DELIVERED", wamid: "w_29d", reply_class: null, handoff_sent_at: null, created_at: new Date(nowMs - 29 * 24 * 3600 * 1000).toISOString() }
+  );
+  const in29d = await handler.handleInboundMessage({ id: "in_29d", from: "919876543210", type: "text", text: { body: "Interested!" } }, nowMs);
+  assert.equal(in29d.matched, true);
+  assert.equal(in29d.handoffSent, true);
+
+  // 6. Opted-out contact sending follow-up message is suppressed cleanly (0 Aura links)
+  db.state.dispatches.push(
+    { id: "d_opt", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+919876543212", status: "DELIVERED", wamid: "w_opt", reply_class: "OPTED_OUT", handoff_sent_at: null, created_at: new Date(nowMs - 1000).toISOString() }
+  );
+  const repliesBefore = replies.length;
+  const optFollowup = await handler.handleInboundMessage({ id: "in_opt_f", from: "919876543212", context: { id: "w_opt" }, type: "text", text: { body: "When are you open?" } }, nowMs);
+  assert.equal(optFollowup.classification, "OPTED_OUT_SUPPRESSED");
+  assert.equal(optFollowup.handoffSent, false);
+  assert.equal(replies.length, repliesBefore);
+
+  // 7. International UK STOP processed accurately
+  const ukStop = await handler.handleInboundMessage({ id: "in_uk_stop", from: "447911123456", type: "text", text: { body: "STOP" } }, nowMs);
+  assert.equal(ukStop.classification, "OPTED_OUT");
+  assert.equal(db.state.contacts[3].opted_out, true);
+
+  // 8. Circuit breaker watermark prevents infinite re-pause loop after Resume on same IST day
+  const todayIso = getIstTodayIso(nowMs);
+  db.state.dispatches.push(
+    { id: "cb_1", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+919876543291", ist_send_date: todayIso, status: "DELIVERED", reply_class: "OPTED_OUT", created_at: new Date(nowMs - 60000).toISOString() },
+    { id: "cb_2", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+919876543292", ist_send_date: todayIso, status: "DELIVERED", reply_class: "OPTED_OUT", created_at: new Date(nowMs - 50000).toISOString() },
+    { id: "cb_3", salon_id: "salon_test", campaign_id: "camp_1", customer_phone: "+919876543293", ist_send_date: todayIso, status: "DELIVERED", reply_class: "OPTED_OUT", created_at: new Date(nowMs - 40000).toISOString() }
+  );
+  const tripped1 = await handler.evaluateCircuitBreaker("camp_1", nowMs - 30000);
+  assert.equal(tripped1, true);
+  assert.equal(db.state.campaigns[0].status, "PAUSED");
+
+  // Operator resumes at nowMs - 10000
+  db.state.campaigns[0].status = "ACTIVE";
+  db.state.campaigns[0].circuit_reset_at = new Date(nowMs - 10000).toISOString();
+  const pausesAfterResumeBefore = pauses.length;
+  const postResumeCheck = await handler.evaluateCircuitBreaker("camp_1", nowMs);
+  assert.equal(postResumeCheck, false);
+  assert.equal(pauses.length, pausesAfterResumeBefore);
+
+  // 9. Happy-path single test_send SENDING_UNKNOWN reconciliation + 409 swallow when already PAUSED + 23505 claim recovery
+  db.state.campaigns[0].status = "PAUSED";
+  db.state.testSends.push({
+    id: "t_solo",
+    salon_id: "salon_test",
+    campaign_id: "camp_1",
+    recipient_phone: "+919876543288",
+    status: "SENDING_UNKNOWN",
+    wamid: null,
+    created_at: new Date(nowMs - 5000).toISOString(),
+  });
+  const testSoloRes = await handler.handleStatusUpdate(
+    { id: "w_solo_fatal", status: "failed", recipient_id: "919876543288", timestamp: "500", errors: [{ code: 190, title: "Bad token" }] },
+    nowMs
+  );
+  assert.equal(testSoloRes.updated, true);
+  assert.equal(testSoloRes.isTestSend, true);
+  assert.equal(db.state.testSends.find((x) => x.id === "t_solo").wamid, "w_solo_fatal");
+  assert.equal(testSoloRes.circuitTripped, undefined); // Already PAUSED -> 409 swallowed safely without throwing
+
+  // PG 23505 race on wamid claim returns null gracefully & falls back to lookupByWamid
+  db.state.dispatches.push({
+    id: "d_race_dup",
+    salon_id: "salon_test",
+    campaign_id: "camp_1",
+    customer_phone: "+919876543277",
+    status: "SENDING_UNKNOWN",
+    wamid: null,
+    created_at: new Date(nowMs - 2000).toISOString(),
+  });
+  const origQuery2 = db.query;
+  db.query = async (sql, params) => {
+    if (sql.replace(/\s+/g, " ").includes("UPDATE campaign_dispatches SET wamid = $2")) {
+      const target = db.state.dispatches.find((x) => x.id === params[0]);
+      if (target) target.wamid = params[1];
+      const dupErr = new Error("duplicate wamid");
+      dupErr.code = "23505";
+      throw dupErr;
+    }
+    return origQuery2(sql, params);
+  };
+  const race23505 = await handler.handleStatusUpdate({ id: "w_race_23505", status: "delivered", recipient_id: "919876543277", timestamp: "501" }, nowMs);
+  db.query = origQuery2;
+  assert.equal(race23505.updated, true);
+  assert.equal(db.state.dispatches.find((x) => x.id === "d_race_dup").status, "DELIVERED");
 });

@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
   rotation_cursor   INTEGER NOT NULL DEFAULT 0,
   pause_reason      TEXT,
   pause_alert_sent_at TIMESTAMPTZ,
+  circuit_reset_at  TIMESTAMPTZ,
   approved_at       TIMESTAMPTZ,
   completed_at      TIMESTAMPTZ,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -29,6 +30,9 @@ CREATE TABLE IF NOT EXISTS campaigns (
 
 ALTER TABLE campaigns
   ADD COLUMN IF NOT EXISTS pause_alert_sent_at TIMESTAMPTZ;
+
+ALTER TABLE campaigns
+  ADD COLUMN IF NOT EXISTS circuit_reset_at TIMESTAMPTZ;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_campaign_per_salon
   ON campaigns (salon_id) WHERE status = 'ACTIVE';
@@ -200,7 +204,11 @@ function createDatabase(connectionString) {
       pool = new Pool({
         connectionString,
         max: 10,
+        connectionTimeoutMillis: 10000,
         ssl: isLocal ? false : { rejectUnauthorized: false },
+      });
+      pool.on("error", (err) => {
+        logEvent("error", "pg_pool_idle_error", { error: err?.message || "Unexpected Postgres pool error" });
       });
     }
     return pool;
@@ -226,17 +234,15 @@ function createDatabase(connectionString) {
     return p.query(text, params);
   }
 
-  /**
-   * Run fn(client) inside a transaction guarded by a salon-scoped PostgreSQL advisory lock.
-   * Serializes daily quota accounting and rotation cursor increments across overlapping ticks.
-   */
-  async function withSalonLock(salonId, fn) {
+  async function runInTransaction(fn, lockSalonId = null) {
     const p = getPool();
     if (!p) throw new Error("PostgreSQL pool not initialized");
     const client = await p.connect();
     try {
       await client.query("BEGIN");
-      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [String(salonId)]);
+      if (lockSalonId !== null) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [String(lockSalonId)]);
+      }
       const result = await fn(client);
       await client.query("COMMIT");
       return result;
@@ -250,6 +256,21 @@ function createDatabase(connectionString) {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Run fn(client) inside a plain PostgreSQL transaction (BEGIN/COMMIT/ROLLBACK).
+   */
+  async function withTransaction(fn) {
+    return runInTransaction(fn, null);
+  }
+
+  /**
+   * Run fn(client) inside a transaction guarded by a salon-scoped PostgreSQL advisory lock.
+   * Serializes daily quota accounting and rotation cursor increments across overlapping ticks.
+   */
+  async function withSalonLock(salonId, fn) {
+    return runInTransaction(fn, salonId);
   }
 
   async function ping() {
@@ -270,6 +291,7 @@ function createDatabase(connectionString) {
     getPool,
     initDatabase,
     query,
+    withTransaction,
     withSalonLock,
     ping,
     close,
