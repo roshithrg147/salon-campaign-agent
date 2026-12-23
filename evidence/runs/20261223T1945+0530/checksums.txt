@@ -1,0 +1,4 @@
+c2b980235f7c81ad291c88b082a16f01f51211943f5c2ec5a548dbb372c67984  ./00-local-setup-baseline.md
+e2ee8a96332e4ab579de43d61a680a1ced6cd6c12d5f98dfb8463f4227f743a1  ./01-service-and-db-verification.md
+9eb4e57e3ab563463a84ec3a4584976a75065e6f3dbd283c40b9621033d006df  ./02-sheets-and-safety-verification.md
+3221312789ffe16f6f82bce2559c128a2421aa5d5052730cdb21e5c5110fd1ee  ./03-final-report.md
