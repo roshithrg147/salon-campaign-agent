@@ -1679,8 +1679,9 @@ async function startServer() {
     if (syncTimer.unref) syncTimer.unref();
   }
 
-  const server = app.listen(config.port, () => {
+  const server = app.listen(config.port, config.host, () => {
     logEvent("info", "server_listening", {
+      host: config.host,
       port: config.port,
       salonId: config.salonId,
       sheetsSyncLoopEnabled: config.sheetsSyncLoopEnabled,

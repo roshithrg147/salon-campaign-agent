@@ -247,6 +247,7 @@ function loadConfig(env = process.env, options = {}) {
   }
 
   return Object.freeze({
+    host: (env.HOST || "0.0.0.0").trim(),
     port: Number(env.PORT || 8081),
     nodeEnv,
     isProduction: nodeEnv === "production",

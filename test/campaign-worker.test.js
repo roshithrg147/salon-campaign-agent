@@ -2273,6 +2273,8 @@ test("F-03/F-04/F-06: HTTP API validates campaign integer bounds, UUID route par
 
   try {
     // F-06: comma-separated x-forwarded-proto starting with https should succeed
+    assert.equal(loadConfig({ ...cfg, ADMIN_USER: "admin", ADMIN_PASSWORD: "super-secret-password-123", APP_SECRET: "s", VERIFY_TOKEN: "v", DATABASE_URL: "postgres://localhost/x", PHONE_NUMBER_ID: "1", ACCESS_TOKEN: "t", GOOGLE_SHEET_ID: "g", SHEET_NAME_COL: "Name", SHEET_PHONE_COL: "Phone", CRON_SECRET: "c" }).host, "0.0.0.0");
+    assert.equal(loadConfig({ ...cfg, HOST: "127.0.0.1", ADMIN_USER: "admin", ADMIN_PASSWORD: "super-secret-password-123", APP_SECRET: "s", VERIFY_TOKEN: "v", DATABASE_URL: "postgres://localhost/x", PHONE_NUMBER_ID: "1", ACCESS_TOKEN: "t", GOOGLE_SHEET_ID: "g", SHEET_NAME_COL: "Name", SHEET_PHONE_COL: "Phone", CRON_SECRET: "c" }).host, "127.0.0.1");
     const panelRes = await fetch(`${base}/`, {
       headers: { Authorization: basicAuth, "x-forwarded-proto": "https, http" },
     });
