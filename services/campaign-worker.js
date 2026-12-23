@@ -3,12 +3,22 @@
 const { getIstDateParts, getIstTodayIso, isWithinIstWindow, maskPhone, logEvent } = require("./config");
 const { FATAL_ACCOUNT_OUTAGE_ERRORS, sanitizeTemplateParam } = require("./meta-api");
 const { normalizeIndianMobileE164 } = require("./sheets-sync");
+const { selectPosterForDispatch, summarizePosterWeighting } = require("./poster-optimizer");
 
 const MEDIA_REFRESH_MAX_AGE_MS = 25 * 24 * 60 * 60 * 1000; // Refresh before Meta's 30-day TTL
 const STALE_SENDING_MS = 5 * 60 * 1000; // Quarantine SENDING -> SENDING_UNKNOWN after 5 min
 const TEST_SEND_MAX_PER_HOUR = 10;
 const UNVERIFIED_GRAPH_CODES = Object.freeze(new Set(["GRAPH_API_UNREACHABLE", "NO_WABA_ID"]));
+const ALLOWED_STATUS_TRANSITIONS = Object.freeze({
+  PAUSED: Object.freeze(["ACTIVE"]),
+  ACTIVE: Object.freeze(["PAUSED"]),
+  COMPLETED: Object.freeze(["ACTIVE"]),
+  ARCHIVED: Object.freeze(["DRAFT", "ACTIVE", "PAUSED"]),
+});
 const QUEUE_PREVIEW_LIMIT = 15;
+const CIRCUIT_BREAKER_DAILY_OPT_OUT_THRESHOLD = 3;
+const CIRCUIT_BREAKER_MIN_ATTEMPTS = 5;
+const CIRCUIT_BREAKER_FAIL_RATIO = 0.25;
 
 class CampaignLifecycleError extends Error {
   constructor(message, statusCode = 400, blockers = null) {
@@ -19,27 +29,51 @@ class CampaignLifecycleError extends Error {
   }
 }
 
-function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
-  async function setCampaignStatus({ campaignId, status, pauseReason = null, queryable = db }) {
-    const validStatuses = new Set(["DRAFT", "ACTIVE", "PAUSED", "COMPLETED", "ARCHIVED"]);
-    if (!validStatuses.has(status)) {
-      throw new CampaignLifecycleError(`Invalid campaign status: ${status}`, 400);
+function createCampaignWorker({ config, db, metaApi, sheetsSync, rngFn = Math.random }) {
+  async function setCampaignStatus({ campaignId, status, pauseReason = null, queryable = db, nowMs = Date.now() }) {
+    const allowedFrom = ALLOWED_STATUS_TRANSITIONS[status];
+    if (!allowedFrom) {
+      throw new CampaignLifecycleError(`Invalid campaign status transition target: ${status}`, 400);
     }
 
-    const res = await queryable.query(
-      `UPDATE campaigns
-       SET status = $3,
-           pause_reason = $4,
-           pause_alert_sent_at = CASE WHEN $3 = 'ACTIVE' THEN NULL ELSE pause_alert_sent_at END,
-           completed_at = CASE WHEN $3 = 'COMPLETED' THEN NOW() ELSE completed_at END,
-           updated_at = NOW()
-       WHERE salon_id = $1 AND id = $2
-       RETURNING *`,
-      [config.salonId, campaignId, status, status === "PAUSED" ? pauseReason : null]
-    );
+    const nowIso = new Date(nowMs).toISOString();
+    let res;
+    try {
+      res = await queryable.query(
+        `UPDATE campaigns
+         SET status = $3,
+             pause_reason = $4,
+             pause_alert_sent_at = CASE WHEN $3 = 'ACTIVE' THEN NULL ELSE pause_alert_sent_at END,
+             circuit_reset_at = CASE WHEN $3 = 'ACTIVE' THEN $6::timestamptz ELSE circuit_reset_at END,
+             completed_at = CASE WHEN $3 = 'COMPLETED' THEN $6::timestamptz ELSE completed_at END,
+             updated_at = NOW()
+         WHERE salon_id = $1 AND id = $2 AND status = ANY($5::text[])
+         RETURNING *`,
+        [config.salonId, campaignId, status, status === "PAUSED" ? pauseReason : null, allowedFrom, nowIso]
+      );
+    } catch (err) {
+      if (err.code === "23505") {
+        throw new CampaignLifecycleError(
+          "Another campaign is already ACTIVE for this salon. Archive or complete it first.",
+          409
+        );
+      }
+      throw err;
+    }
 
     if (!res.rows || res.rows.length === 0) {
-      throw new CampaignLifecycleError("Campaign not found", 404);
+      const existingRes = await queryable.query(
+        `SELECT status FROM campaigns WHERE salon_id = $1 AND id = $2`,
+        [config.salonId, campaignId]
+      );
+      const existing = existingRes.rows?.[0];
+      if (!existing) {
+        throw new CampaignLifecycleError("Campaign not found", 404);
+      }
+      throw new CampaignLifecycleError(
+        `Invalid campaign transition from ${existing.status} to ${status}`,
+        409
+      );
     }
 
     logEvent("info", "campaign_status_changed", {
@@ -49,6 +83,84 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       pauseReason,
     });
     return res.rows[0];
+  }
+
+  async function tripCircuitBreaker({ campaignId, reason, errorCode = null, dedupKey, payload = {}, nowMs = Date.now() }) {
+    try {
+      await setCampaignStatus({
+        campaignId,
+        status: "PAUSED",
+        pauseReason: reason,
+        nowMs,
+      });
+    } catch (err) {
+      if (err instanceof CampaignLifecycleError && err.statusCode === 409) {
+        return { tripped: false, alreadyChanged: true };
+      }
+      throw err;
+    }
+    await notifyOwnerOnPause({
+      campaignId,
+      reason,
+      errorCode,
+      nowMs,
+    });
+    if (dedupKey) {
+      await recordEvent("CIRCUIT_TRIP", dedupKey, payload);
+    }
+    return { tripped: true };
+  }
+
+  async function evaluateRollingCircuitBreaker(campaignId, nowMs = Date.now()) {
+    if (!campaignId) return { tripped: false };
+    const todayIst = getIstTodayIso(nowMs);
+    const campRes = await db.query(
+      `SELECT status, circuit_reset_at
+       FROM campaigns
+       WHERE salon_id = $1 AND id = $2`,
+      [config.salonId, campaignId]
+    );
+    const camp = campRes.rows?.[0];
+    if (!camp || camp.status !== "ACTIVE") {
+      return { tripped: false };
+    }
+    const resetCutoffIso = camp.circuit_reset_at ? new Date(camp.circuit_reset_at).toISOString() : null;
+
+    const statsRes = await db.query(
+      `SELECT
+         COUNT(*)::int AS attempts,
+         COUNT(*) FILTER (WHERE status = 'FAILED' AND COALESCE(meta_error_detail, '') != 'OPTED_OUT_PRE_SEND')::int AS hard_fails,
+         COUNT(*) FILTER (WHERE reply_class = 'OPTED_OUT')::int AS opt_outs
+       FROM campaign_dispatches
+       WHERE salon_id = $1
+         AND campaign_id = $2
+         AND ist_send_date = $3
+         AND ($4::timestamptz IS NULL OR created_at >= $4::timestamptz)`,
+      [config.salonId, campaignId, todayIst, resetCutoffIso]
+    );
+    const row = statsRes.rows?.[0];
+    if (!row) return { tripped: false };
+
+    const attempts = Number(row.attempts || 0);
+    const hardFails = Number(row.hard_fails || 0);
+    const optOuts = Number(row.opt_outs || 0);
+
+    let tripReason = null;
+    if (optOuts >= CIRCUIT_BREAKER_DAILY_OPT_OUT_THRESHOLD) {
+      tripReason = `Circuit breaker: ${optOuts} explicit STOP opt-outs today (threshold ${CIRCUIT_BREAKER_DAILY_OPT_OUT_THRESHOLD})`;
+    } else if (attempts >= CIRCUIT_BREAKER_MIN_ATTEMPTS && hardFails / attempts >= CIRCUIT_BREAKER_FAIL_RATIO) {
+      tripReason = `Circuit breaker: ${hardFails}/${attempts} (${Math.round((hardFails / attempts) * 100)}%) non-131049 failures today`;
+    }
+
+    if (!tripReason) return { tripped: false };
+    return tripCircuitBreaker({
+      campaignId,
+      reason: tripReason,
+      errorCode: null,
+      dedupKey: `circuit:rolling:${campaignId}:${todayIst}:${optOuts}:${hardFails}`,
+      payload: { campaignId, tripReason, attempts, hardFails, optOuts },
+      nowMs,
+    });
   }
 
   async function recordEvent(eventType, dedupKey, payload, { wamid = null, customerPhone = null } = {}) {
@@ -218,7 +330,8 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
    * Fresh Postgres-backed account outage blocker check (EXP-A / D2).
    * Clears ONLY when a newer send attempt (created_at > blocker.created_at) achieves DELIVERED or READ.
    */
-  async function getObservedBlocker() {
+  async function getObservedBlocker(nowMs = Date.now()) {
+    const cutoffIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
     const blockerRes = await db.query(
       `SELECT source, id, status, meta_error_code, meta_error_detail, created_at
        FROM (
@@ -227,18 +340,18 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
          WHERE salon_id = $1
            AND status = 'FAILED'
            AND meta_error_code IN (10, 190, 131031, 131042)
-           AND created_at > NOW() - INTERVAL '24 hours'
+           AND created_at > $2::timestamptz
          UNION ALL
          SELECT 'test_send' AS source, id, status, meta_error_code, meta_error_detail, created_at
          FROM campaign_test_sends
          WHERE salon_id = $1
            AND status = 'FAILED'
            AND meta_error_code IN (10, 190, 131031, 131042)
-           AND created_at > NOW() - INTERVAL '24 hours'
+           AND created_at > $2::timestamptz
        ) blockers
        ORDER BY created_at DESC
        LIMIT 1`,
-      [config.salonId]
+      [config.salonId, cutoffIso]
     );
     const blocker = blockerRes.rows?.[0];
     if (!blocker) return null;
@@ -277,7 +390,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
               alert: { name: config.alertTemplateName || "salon_campaign_alert_v1", language: config.alertTemplateLocale || "en", status: "UNKNOWN" },
             },
           }),
-      getObservedBlocker(),
+      getObservedBlocker(nowMs),
     ]);
 
     const blockers = [];
@@ -295,13 +408,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       });
     }
 
-    if (!graph.graphReachable) {
-      blockers.push({
-        code: "GRAPH_API_UNREACHABLE",
-        hard: false,
-        message: `Meta Graph API check failed: ${graph.graphError?.message || "Unreachable"}.`,
-      });
-    } else {
+    if (graph.phone) {
       const phoneStatus = String(graph.phone?.status || "").toUpperCase();
       if (phoneStatus && phoneStatus !== "CONNECTED") {
         blockers.push({
@@ -352,14 +459,18 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
           });
         }
       }
+    }
 
-      if (!graph.wabaIdConfigured) {
+    if (!graph.wabaIdConfigured) {
+      if (graph.graphReachable) {
         blockers.push({
           code: "NO_WABA_ID",
           hard: false,
           message: "WABA_ID is not configured; marketing template approval cannot be verified.",
         });
-      } else {
+      }
+    } else {
+      if (graph.waba) {
         const wabaStatus = String(graph.waba?.accountReviewStatus || "").toUpperCase();
         if (wabaStatus && wabaStatus !== "APPROVED") {
           blockers.push({
@@ -368,29 +479,56 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
             message: `WhatsApp Business Account review status is ${wabaStatus} (expected APPROVED).`,
           });
         }
-        const mktStatus = String(graph.templates?.marketing?.status || "").toUpperCase();
-        if (mktStatus !== "APPROVED") {
-          blockers.push({
-            code: `MARKETING_TEMPLATE_${mktStatus}`,
-            hard: true,
-            message: `Marketing template '${graph.templates?.marketing?.name}' (${graph.templates?.marketing?.language}) status is ${mktStatus}.`,
-          });
-        }
-        const digestStatus = String(graph.templates?.ownerDigest?.status || "").toUpperCase();
-        if (digestStatus && digestStatus !== "APPROVED") {
-          warnings.push({
-            code: `OWNER_DIGEST_TEMPLATE_${digestStatus}`,
-            message: `Owner digest template '${graph.templates?.ownerDigest?.name}' is ${digestStatus}.`,
-          });
-        }
-        const alertStatus = String(graph.templates?.alert?.status || "").toUpperCase();
-        if (alertStatus && alertStatus !== "APPROVED") {
-          warnings.push({
-            code: `ALERT_TEMPLATE_${alertStatus}`,
-            message: `Owner pause alert template '${graph.templates?.alert?.name}' is ${alertStatus}.`,
-          });
-        }
       }
+      const mktStatus = String(graph.templates?.marketing?.status || "").toUpperCase();
+      if (mktStatus && mktStatus !== "UNKNOWN" && mktStatus !== "APPROVED") {
+        blockers.push({
+          code: `MARKETING_TEMPLATE_${mktStatus}`,
+          hard: true,
+          message: `Marketing template '${graph.templates?.marketing?.name}' (${graph.templates?.marketing?.language}) status is ${mktStatus}.`,
+        });
+      } else if (graph.graphReachable && (!mktStatus || mktStatus === "UNKNOWN")) {
+        blockers.push({
+          code: `MARKETING_TEMPLATE_${mktStatus || "UNKNOWN"}`,
+          hard: true,
+          message: `Marketing template '${graph.templates?.marketing?.name}' (${graph.templates?.marketing?.language}) status is ${mktStatus || "UNKNOWN"}.`,
+        });
+      }
+      const digestStatus = String(graph.templates?.ownerDigest?.status || "").toUpperCase();
+      if (digestStatus && digestStatus !== "UNKNOWN" && digestStatus !== "APPROVED") {
+        warnings.push({
+          code: `OWNER_DIGEST_TEMPLATE_${digestStatus}`,
+          message: `Owner digest template '${graph.templates?.ownerDigest?.name}' is ${digestStatus}.`,
+        });
+      }
+      const alertStatus = String(graph.templates?.alert?.status || "").toUpperCase();
+      if (alertStatus && alertStatus !== "UNKNOWN" && alertStatus !== "APPROVED") {
+        warnings.push({
+          code: `ALERT_TEMPLATE_${alertStatus}`,
+          message: `Owner pause alert template '${graph.templates?.alert?.name}' is ${alertStatus}.`,
+        });
+      }
+    }
+
+    if (!graph.graphReachable) {
+      const graphCode = Number(graph.graphError?.code) || null;
+      const isHardAuthOrOutage =
+        Boolean(graphCode) &&
+        (FATAL_ACCOUNT_OUTAGE_ERRORS.has(graphCode) || graphCode === 401 || graphCode === 403);
+      blockers.push(
+        isHardAuthOrOutage
+          ? {
+              code: graphCode === 190 || graphCode === 401 ? "META_AUTH_INVALID" : "META_PERMISSION_OR_OUTAGE",
+              metaErrorCode: graphCode,
+              hard: true,
+              message: `Meta Graph auth/account error (${graphCode}): ${graph.graphError?.message || "Credential or permission check failed"}.`,
+            }
+          : {
+              code: "GRAPH_API_UNREACHABLE",
+              hard: false,
+              message: `Meta Graph API check failed: ${graph.graphError?.message || "Unreachable"}.`,
+            }
+      );
     }
 
     return {
@@ -454,6 +592,14 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       });
     }
 
+    const noEligibleMsg =
+      "No eligible consented contacts ready for dispatch; mark Campaign_Eligible = YES in Google Sheets and sync first.";
+    const throwNoEligible = () => {
+      throw new CampaignLifecycleError(noEligibleMsg, 409, [
+        { code: "NO_ELIGIBLE_CONTACTS", hard: true, message: noEligibleMsg },
+      ]);
+    };
+
     const cooldownCutoffIso = new Date(
       opts.nowMs - Number(campaign.cooldown_days || 14) * 24 * 60 * 60 * 1000
     ).toISOString();
@@ -463,11 +609,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       limit: 1,
     });
     if (eligiblePreview.length === 0) {
-      const noEligibleMsg =
-        "No eligible consented contacts ready for dispatch; mark Campaign_Eligible = YES in Google Sheets and sync first.";
-      throw new CampaignLifecycleError(noEligibleMsg, 409, [
-        { code: "NO_ELIGIBLE_CONTACTS", hard: true, message: noEligibleMsg },
-      ]);
+      throwNoEligible();
     }
 
     const postersRes = await db.query(
@@ -497,22 +639,73 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
     }
 
     try {
-      const updated = await db.query(
-        `UPDATE campaigns
-         SET status = 'ACTIVE',
-             approved_at = NOW(),
-             pause_reason = NULL,
-             pause_alert_sent_at = NULL,
-             updated_at = NOW()
-         WHERE salon_id = $1 AND id = $2 AND status = 'DRAFT'
-         RETURNING *`,
-        [config.salonId, campaignId]
-      );
-      if (!updated.rows || updated.rows.length === 0) {
-        throw new CampaignLifecycleError("Campaign was already approved or modified", 409);
-      }
+      const approveFn = async (client) => {
+        const liveCampRes = await client.query(
+          `SELECT * FROM campaigns WHERE salon_id = $1 AND id = $2`,
+          [config.salonId, campaignId]
+        );
+        const liveCampaign = liveCampRes.rows?.[0];
+        if (!liveCampaign || liveCampaign.status !== "DRAFT") {
+          throw new CampaignLifecycleError("Campaign was already approved or modified", 409);
+        }
+        const liveCooldownIso = new Date(
+          opts.nowMs - Number(liveCampaign.cooldown_days || 14) * 24 * 60 * 60 * 1000
+        ).toISOString();
+        const liveEligible = await fetchEligibleContacts(client, {
+          campaign: liveCampaign,
+          cooldownCutoffIso: liveCooldownIso,
+          limit: 1,
+        });
+        if (liveEligible.length === 0) {
+          throwNoEligible();
+        }
+        const recheckPostersRes = await client.query(
+          `SELECT id, slot_index, slogan, meta_media_id FROM campaign_posters
+           WHERE salon_id = $1 AND campaign_id = $2
+           ORDER BY slot_index ASC`,
+          [config.salonId, campaignId]
+        );
+        const rechecked = recheckPostersRes.rows || posters;
+        if (rechecked.length !== 4) {
+          throw new CampaignLifecycleError(
+            `All 4 posters must be uploaded before approving (currently ${rechecked.length}/4)`,
+            400
+          );
+        }
+        for (const rp of rechecked) {
+          sanitizeTemplateParam(rp.slogan, {
+            maxLength: 160,
+            fieldName: `Poster #${rp.slot_index} slogan`,
+          });
+          if (!rp.meta_media_id && typeof metaApi?.uploadPosterMedia === "function") {
+            throw new CampaignLifecycleError(
+              `Poster #${rp.slot_index} was modified during approval; please retry Approve.`,
+              409
+            );
+          }
+        }
+        const updated = await client.query(
+          `UPDATE campaigns
+           SET status = 'ACTIVE',
+               approved_at = NOW(),
+               pause_reason = NULL,
+               pause_alert_sent_at = NULL,
+               updated_at = NOW()
+           WHERE salon_id = $1 AND id = $2 AND status = 'DRAFT'
+           RETURNING *`,
+          [config.salonId, campaignId]
+        );
+        if (!updated.rows || updated.rows.length === 0) {
+          throw new CampaignLifecycleError("Campaign was already approved or modified", 409);
+        }
+        return updated.rows[0];
+      };
+      const approvedRow =
+        typeof db.withSalonLock === "function"
+          ? await db.withSalonLock(config.salonId, approveFn)
+          : await approveFn(db);
       logEvent("info", "campaign_approved", { salonId: config.salonId, campaignId });
-      return updated.rows[0];
+      return approvedRow;
     } catch (err) {
       if (err.code === "23505") {
         throw new CampaignLifecycleError(
@@ -619,6 +812,19 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
     return res.rows || [];
   }
 
+  async function fetchPosterDispatchStats(queryable, campaignId) {
+    const statsRes = await queryable.query(
+      `SELECT poster_id,
+              COUNT(*) FILTER (WHERE status IN ('DELIVERED', 'READ'))::int AS delivered,
+              COUNT(*) FILTER (WHERE status IN ('DELIVERED', 'READ') AND reply_class = 'LEAD_GENERATED')::int AS leads
+       FROM campaign_dispatches
+       WHERE salon_id = $1 AND campaign_id = $2
+       GROUP BY poster_id`,
+      [config.salonId, campaignId]
+    );
+    return statsRes.rows || [];
+  }
+
   /**
    * Read-only Next Dispatch Queue Preview (EXP-E / D6): next up to 15 eligible consented contacts + projected poster slots.
    */
@@ -654,13 +860,36 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       limit: boundedLimit,
     });
     const baseCursor = Number(campaign.rotation_cursor || 0);
+    const statsRows = posters.length > 1 ? await fetchPosterDispatchStats(db, campaign.id) : [];
+    const weighting = summarizePosterWeighting({
+      funnelRows: posters.map((p) => {
+        const stat = statsRows.find((r) => String(r.poster_id) === String(p.id));
+        return {
+          slotIndex: p.slot_index,
+          delivered: Number(stat?.delivered || 0),
+          leads: Number(stat?.leads || 0),
+        };
+      }),
+      mode: config.posterWeightingMode || "thompson",
+      minDelivered: config.posterWeightingMinDelivered || 500,
+    });
+    const topPoster = weighting.active && weighting.topSlotIndex
+      ? posters.find((p) => Number(p.slot_index) === Number(weighting.topSlotIndex)) || posters[0]
+      : null;
+
     const items = contacts.map((contact, idx) => {
-      const projectedPoster = posters.length > 0 ? posters[(baseCursor + idx) % posters.length] : null;
+      const projectedPoster =
+        posters.length > 0
+          ? weighting.active && topPoster
+            ? topPoster
+            : posters[(baseCursor + idx) % posters.length]
+          : null;
       return {
         maskedPhone: maskPhone(contact.phone_e164),
         displayName: contact.display_name || "Valued Guest",
         posterSlot: projectedPoster ? projectedPoster.slot_index : null,
         posterSlogan: projectedPoster ? projectedPoster.slogan : null,
+        isWeighted: Boolean(weighting.active),
       };
     });
 
@@ -668,6 +897,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       campaignId: campaign.id,
       campaignName: campaign.name,
       campaignStatus: campaign.status,
+      weighting,
       items,
     };
   }
@@ -736,23 +966,55 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       if (!contact) {
         const inflightRes = await client.query(
           `SELECT COUNT(*)::int AS cnt FROM campaign_dispatches
-           WHERE campaign_id = $1 AND status IN ('QUEUED','SENDING')`,
+           WHERE campaign_id = $1 AND status IN ('QUEUED','SENDING','SENDING_UNKNOWN')`,
           [campaign.id]
         );
-        if (Number(inflightRes.rows?.[0]?.cnt || 0) === 0) {
+        const cooldownRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt
+           FROM campaign_contacts c
+           WHERE c.salon_id = $1
+             AND c.eligibility_status = 'ELIGIBLE'
+             AND c.opted_out = FALSE
+             AND c.consent_recorded_at IS NOT NULL
+             AND ($2::boolean = FALSE OR c.sheet_eligible = TRUE)
+             AND NOT EXISTS (
+               SELECT 1 FROM campaign_dispatches d
+               WHERE d.campaign_id = $3 AND d.customer_phone = c.phone_e164
+             )`,
+          [config.salonId, Boolean(campaign.pilot_mode), campaign.id]
+        );
+        const cooldownPending = Number(cooldownRes.rows?.[0]?.cnt || 0);
+        if (Number(inflightRes.rows?.[0]?.cnt || 0) === 0 && cooldownPending === 0) {
           await setCampaignStatus({
             campaignId: campaign.id,
             status: "COMPLETED",
             queryable: client,
+            nowMs,
           });
           return { completed: true, campaignId: campaign.id };
         }
-        return { skipped: "NO_ELIGIBLE_CONTACTS", campaignId: campaign.id };
+        return {
+          skipped: cooldownPending > 0 ? "COOLDOWN_PENDING" : "NO_ELIGIBLE_CONTACTS",
+          campaignId: campaign.id,
+        };
       }
 
-      // Campaign-level persistent round-robin cursor across days (R3-2 fix)
+      // Campaign-level persistent round-robin cursor across days (R3-2 fix),
+      // transitioning to Beta-Bernoulli Thompson sampling once delivered >= threshold (TODOS #2).
       const cursor = Number(campaign.rotation_cursor || 0);
-      const chosenPoster = posters[cursor % posters.length];
+      const posterStatsRows =
+        posters.length > 1 && (config.posterWeightingMode || "thompson") === "thompson"
+          ? await fetchPosterDispatchStats(client, campaign.id)
+          : [];
+      const selection = selectPosterForDispatch({
+        posters,
+        statsRows: posterStatsRows,
+        rotationCursor: cursor,
+        mode: config.posterWeightingMode || "thompson",
+        minDelivered: config.posterWeightingMinDelivered || 500,
+        rngFn,
+      });
+      const chosenPoster = selection.poster;
 
       await client.query(
         `UPDATE campaigns SET rotation_cursor = rotation_cursor + 1, updated_at = NOW() WHERE id = $1`,
@@ -779,6 +1041,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
         claimed: true,
         campaign,
         poster: chosenPoster,
+        posterStrategy: selection.strategy,
         contact,
         dispatch: dispRes.rows[0],
         todayCountAfterClaim: todayCount + 1,
@@ -789,7 +1052,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
       return claim;
     }
 
-    const { campaign, poster, contact, dispatch } = claim;
+    const { campaign, poster, posterStrategy, contact, dispatch } = claim;
 
     // Ensure fresh Meta media_id (EXP-4: auto-refresh if > 25 days old)
     let mediaId;
@@ -807,20 +1070,16 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
          WHERE id = $1 AND status IN ('SENDING', 'SENDING_UNKNOWN')`,
         [dispatch.id, err.errorCode || null, `Media refresh failed: ${err.message}`.slice(0, 500)]
       );
-      await setCampaignStatus({
-        campaignId: campaign.id,
-        status: "PAUSED",
-        pauseReason,
-      });
-      await notifyOwnerOnPause({
+      await tripCircuitBreaker({
         campaignId: campaign.id,
         reason: pauseReason,
         errorCode: err.errorCode || null,
+        dedupKey: `circuit:media:${dispatch.id}`,
+        payload: {
+          reason: "MEDIA_UPLOAD_FAILED",
+          error: err.message,
+        },
         nowMs,
-      });
-      await recordEvent("CIRCUIT_TRIP", `circuit:media:${dispatch.id}`, {
-        reason: "MEDIA_UPLOAD_FAILED",
-        error: err.message,
       });
       if (sheetsSync) await sheetsSync.enqueueSync(contact.phone_e164);
       return { dispatched: 0, circuitTripped: true, error: err.message };
@@ -873,6 +1132,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
         campaignId: campaign.id,
         dispatchId: dispatch.id,
         posterSlot: poster.slot_index,
+        posterStrategy,
         wamid: sendResult.wamid,
         maskedPhone: maskPhone(contact.phone_e164),
       });
@@ -881,11 +1141,20 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
         dispatchId: dispatch.id,
         wamid: sendResult.wamid,
         posterSlot: poster.slot_index,
+        posterStrategy,
       };
     }
 
     if (sendResult.ambiguousNetworkError) {
-      // Leave in SENDING so stale reaper quarantines as SENDING_UNKNOWN (NEVER blind retry)
+      // Transition monotonically to SENDING_UNKNOWN immediately (never overwrite fast webhooks; NEVER blind retry)
+      await db.query(
+        `UPDATE campaign_dispatches
+         SET status = 'SENDING_UNKNOWN',
+             meta_error_detail = COALESCE(meta_error_detail, $2),
+             updated_at = NOW()
+         WHERE id = $1 AND status = 'SENDING'`,
+        [dispatch.id, sendResult.errorMessage || "Ambiguous network error"]
+      );
       return {
         dispatched: 0,
         ambiguous: true,
@@ -909,22 +1178,32 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
 
     if (sendResult.isFatalTemplate) {
       const reason = `Circuit breaker tripped on Meta error ${sendResult.errorCode}: ${sendResult.errorMessage}`;
-      await setCampaignStatus({
-        campaignId: campaign.id,
-        status: "PAUSED",
-        pauseReason: reason,
-      });
-      await notifyOwnerOnPause({
+      await tripCircuitBreaker({
         campaignId: campaign.id,
         reason,
         errorCode: sendResult.errorCode,
+        dedupKey: `circuit:meta:${dispatch.id}`,
+        payload: {
+          errorCode: sendResult.errorCode,
+          errorMessage: sendResult.errorMessage,
+        },
         nowMs,
       });
-      await recordEvent("CIRCUIT_TRIP", `circuit:meta:${dispatch.id}`, {
-        errorCode: sendResult.errorCode,
-        errorMessage: sendResult.errorMessage,
-      });
       return { dispatched: 0, circuitTripped: true, errorCode: sendResult.errorCode };
+    }
+
+    if (!sendResult.isFrequencyCap) {
+      const rollingTrip = await evaluateRollingCircuitBreaker(campaign.id, nowMs);
+      if (rollingTrip.tripped) {
+        return {
+          dispatched: 0,
+          circuitTripped: true,
+          failed: true,
+          status: nextStatus,
+          errorCode: sendResult.errorCode,
+          errorMessage: sendResult.errorMessage,
+        };
+      }
     }
 
     return {
@@ -1024,6 +1303,17 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
             429
           );
         }
+        const activeSendingRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM campaign_test_sends
+           WHERE salon_id = $1 AND recipient_phone = $2 AND status = 'SENDING' AND wamid IS NULL AND sending_started_at > $3`,
+          [config.salonId, phoneNorm.phoneE164, new Date(nowMs - STALE_SENDING_MS).toISOString()]
+        );
+        if (Number(activeSendingRes.rows?.[0]?.cnt || 0) > 0) {
+          throw new CampaignLifecycleError(
+            "A test preview send is already in flight for this phone; wait a moment and retry.",
+            409
+          );
+        }
         const nowIso = new Date(nowMs).toISOString();
         const insRes = await client.query(
           `INSERT INTO campaign_test_sends (
@@ -1096,6 +1386,16 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
           errorMessage: null,
         });
       } else if (sendRes.ambiguousNetworkError) {
+        if (stagedItem.testSendId) {
+          await db.query(
+            `UPDATE campaign_test_sends
+             SET status = 'SENDING_UNKNOWN',
+                 meta_error_detail = COALESCE(meta_error_detail, $2),
+                 updated_at = NOW()
+             WHERE id = $1 AND status = 'SENDING'`,
+            [stagedItem.testSendId, sendRes.errorMessage || "Ambiguous network error"]
+          );
+        }
         results.push({
           id: stagedItem.testSendId,
           slotIndex: stagedItem.poster.slot_index,
@@ -1106,6 +1406,7 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
           errorCode: null,
           errorMessage: sendRes.errorMessage,
         });
+        break;
       } else {
         const nextStatus = sendRes.isFrequencyCap ? "CAPPED_131049" : "FAILED";
         if (stagedItem.testSendId) {
@@ -1138,21 +1439,17 @@ function createCampaignWorker({ config, db, metaApi, sheetsSync }) {
           const activeCampaign = activeRes.rows?.[0];
           if (activeCampaign) {
             const reason = `Circuit breaker tripped on Meta error ${sendRes.errorCode}: ${sendRes.errorMessage}`;
-            await setCampaignStatus({
-              campaignId: activeCampaign.id,
-              status: "PAUSED",
-              pauseReason: reason,
-            });
-            await notifyOwnerOnPause({
+            await tripCircuitBreaker({
               campaignId: activeCampaign.id,
               reason,
               errorCode: sendRes.errorCode,
+              dedupKey: `circuit:test_sync:${stagedItem.testSendId || campaignId}`,
+              payload: {
+                campaignId: activeCampaign.id,
+                errorCode: sendRes.errorCode,
+                errorMessage: sendRes.errorMessage,
+              },
               nowMs,
-            });
-            await recordEvent("CIRCUIT_TRIP", `circuit:test_sync:${stagedItem.testSendId || campaignId}`, {
-              campaignId: activeCampaign.id,
-              errorCode: sendRes.errorCode,
-              errorMessage: sendRes.errorMessage,
             });
           }
           break;

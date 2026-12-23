@@ -5,10 +5,12 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 
 const { loadConfig, ConfigStartupError, parseHttpOrigin, parseMetaTemplateTtl, getIstTodayIso, isWithinIstWindow } = require("../services/config");
-const { SCHEMA_SQL } = require("../services/db");
+const { SCHEMA_SQL, createDatabase } = require("../services/db");
 const { sanitizeTemplateParam, TemplateParamError, MetaMediaUploadError, FATAL_TEMPLATE_ERRORS, createMetaApi } = require("../services/meta-api");
 const { validatePosterFile, InvalidPosterError, createSloganAI } = require("../services/slogan-ai");
 const { createCampaignWorker, CampaignLifecycleError } = require("../services/campaign-worker");
+const { selectPosterForDispatch, summarizePosterWeighting, sampleGamma, sampleBeta } = require("../services/poster-optimizer");
+const { normalizeWebhookPhoneE164 } = require("../services/webhook-handler");
 const { buildMarketingTemplateSpec, buildAlertTemplateSpec } = require("../scripts/setup-meta-templates");
 const { createApp } = require("../app");
 
@@ -94,22 +96,39 @@ function createInMemoryDb() {
       return { rows: [{ ...c }] };
     }
 
-    // Campaign status update
+    // Campaign status update (enforces transition preconditions + unique ACTIVE index)
     if (s.startsWith("UPDATE campaigns SET status = $3")) {
-      const [salonId, id, status, pauseReason] = params;
+      const [salonId, id, status, pauseReason, allowedFrom, nowIso] = params;
       const c = state.campaigns.find((x) => x.salon_id === salonId && x.id === id);
       if (!c) return { rows: [] };
+      if (Array.isArray(allowedFrom) && !allowedFrom.includes(c.status)) {
+        return { rows: [] };
+      }
+      if (status === "ACTIVE") {
+        const existingActive = state.campaigns.find((x) => x.salon_id === salonId && x.status === "ACTIVE" && x.id !== id);
+        if (existingActive) {
+          const err = new Error("duplicate active campaign");
+          err.code = "23505";
+          throw err;
+        }
+      }
       c.status = status;
       c.pause_reason = status === "PAUSED" ? pauseReason : null;
-      if (status === "ACTIVE") c.pause_alert_sent_at = null;
+      if (status === "ACTIVE") {
+        c.pause_alert_sent_at = null;
+        c.circuit_reset_at = nowIso || new Date().toISOString();
+      }
+      if (status === "COMPLETED") {
+        c.completed_at = nowIso || new Date().toISOString();
+      }
       return { rows: [{ ...c }] };
     }
 
     // Observed blocker 24h UNION ALL query
     if (s.includes(") blockers ORDER BY created_at DESC LIMIT 1")) {
-      const salonId = params[0];
+      const [salonId, cutoffIso] = params;
       const outageCodes = new Set([10, 190, 131031, 131042]);
-      const cutoffMs = Date.now() - 24 * 3600 * 1000;
+      const cutoffMs = cutoffIso ? new Date(cutoffIso).getTime() : Date.now() - 24 * 3600 * 1000;
       const rows = [
         ...state.dispatches
           .filter((d) => d.salon_id === salonId && d.status === "FAILED" && outageCodes.has(Number(d.meta_error_code)))
@@ -165,9 +184,30 @@ function createInMemoryDb() {
     }
 
     // Campaign by id
-    if (s.startsWith("SELECT status FROM campaigns WHERE salon_id = $1 AND id = $2")) {
+    if (
+      s.startsWith("SELECT status FROM campaigns WHERE salon_id = $1 AND id = $2") ||
+      s.startsWith("SELECT status, circuit_reset_at FROM campaigns WHERE salon_id = $1 AND id = $2")
+    ) {
       const c = state.campaigns.find((x) => x.salon_id === params[0] && x.id === params[1]);
-      return { rows: c ? [{ status: c.status }] : [] };
+      return { rows: c ? [{ status: c.status, circuit_reset_at: c.circuit_reset_at || null }] : [] };
+    }
+
+    // Rolling circuit-breaker stats query
+    if (s.includes("COUNT(*) FILTER (WHERE status = 'FAILED' AND COALESCE(meta_error_detail, '') != 'OPTED_OUT_PRE_SEND')::int AS hard_fails")) {
+      const [salonId, campaignId, todayIst, resetCutoffIso] = params;
+      const cutoffMs = resetCutoffIso ? new Date(resetCutoffIso).getTime() : 0;
+      const matching = state.dispatches.filter((d) => {
+        if (d.salon_id !== salonId || d.campaign_id !== campaignId || d.ist_send_date !== todayIst) return false;
+        if (cutoffMs && d.created_at && new Date(d.created_at).getTime() < cutoffMs) return false;
+        return true;
+      });
+      return {
+        rows: [{
+          attempts: matching.length,
+          hard_fails: matching.filter((d) => d.status === "FAILED" && (d.meta_error_detail || "") !== "OPTED_OUT_PRE_SEND").length,
+          opt_outs: matching.filter((d) => d.reply_class === "OPTED_OUT").length,
+        }],
+      };
     }
 
     // Count today's dispatches
@@ -176,6 +216,20 @@ function createInMemoryDb() {
         (d) => d.salon_id === params[0] && d.ist_send_date === params[1]
       ).length;
       return { rows: [{ cnt }] };
+    }
+
+    // Per-poster delivered/lead stats for Thompson sampling
+    if (s.includes("FROM campaign_dispatches WHERE salon_id = $1 AND campaign_id = $2 GROUP BY poster_id")) {
+      const byPoster = new Map();
+      for (const d of state.dispatches) {
+        if (d.salon_id !== params[0] || d.campaign_id !== params[1]) continue;
+        if (d.status !== "DELIVERED" && d.status !== "READ") continue;
+        const entry = byPoster.get(d.poster_id) || { poster_id: d.poster_id, delivered: 0, leads: 0 };
+        entry.delivered += 1;
+        if (d.reply_class === "LEAD_GENERATED") entry.leads += 1;
+        byPoster.set(d.poster_id, entry);
+      }
+      return { rows: Array.from(byPoster.values()) };
     }
 
     // Posters for campaign
@@ -216,7 +270,15 @@ function createInMemoryDb() {
       const [salonId, campId, slotIndex, mimeType, bytes, sha256, hint, slogan] = params;
       let existing = state.posters.find((p) => p.campaign_id === campId && p.slot_index === slotIndex);
       if (existing) {
-        Object.assign(existing, { mime_type: mimeType, image_bytes: bytes, image_sha256: sha256, offer_hint: hint, slogan });
+        Object.assign(existing, {
+          mime_type: mimeType,
+          image_bytes: bytes,
+          image_sha256: sha256,
+          offer_hint: hint,
+          slogan,
+          meta_media_id: null,
+          media_uploaded_at: null,
+        });
       } else {
         existing = {
           id: `poster_${slotIndex}_${Date.now()}`,
@@ -234,6 +296,20 @@ function createInMemoryDb() {
         state.posters.push(existing);
       }
       return { rows: [{ ...existing }] };
+    }
+
+    // Count contacts temporarily excluded only by cooldown (without dispatch in this campaign)
+    if (s.startsWith("SELECT COUNT(*)::int AS cnt FROM campaign_contacts c WHERE c.salon_id = $1")) {
+      const [salonId, pilotMode, campaignId] = params;
+      const cnt = state.contacts.filter((c) => {
+        if (c.salon_id !== salonId) return false;
+        if (c.eligibility_status !== "ELIGIBLE") return false;
+        if (c.opted_out === true) return false;
+        if (!c.consent_recorded_at) return false;
+        if (pilotMode && !c.sheet_eligible) return false;
+        return !state.dispatches.some((d) => d.campaign_id === campaignId && d.customer_phone === c.phone_e164);
+      }).length;
+      return { rows: [{ cnt }] };
     }
 
     // Select eligible consented contacts (respects LIMIT $5 and ORDER BY last_contacted_at ASC NULLS FIRST)
@@ -264,9 +340,12 @@ function createInMemoryDb() {
     }
 
     // Inflight count
-    if (s.includes("status IN ('QUEUED','SENDING')")) {
+    if (s.includes("status IN ('QUEUED','SENDING'") ) {
+      const includeUnknown = s.includes("'SENDING_UNKNOWN'");
       const cnt = state.dispatches.filter(
-        (d) => d.campaign_id === params[0] && (d.status === "QUEUED" || d.status === "SENDING")
+        (d) =>
+          d.campaign_id === params[0] &&
+          (d.status === "QUEUED" || d.status === "SENDING" || (includeUnknown && d.status === "SENDING_UNKNOWN"))
       ).length;
       return { rows: [{ cnt }] };
     }
@@ -291,6 +370,7 @@ function createInMemoryDb() {
         status: "SENDING",
         wamid: null,
         sending_started_at: startedAt,
+        created_at: startedAt,
         meta_error_code: null,
         meta_error_detail: null,
         reply_class: null,
@@ -359,6 +439,21 @@ function createInMemoryDb() {
       return { rows: [] };
     }
 
+    // campaign_test_sends concurrent active SENDING guard
+    if (s.includes("FROM campaign_test_sends WHERE salon_id = $1 AND recipient_phone = $2 AND status = 'SENDING'")) {
+      const [salonId, recipientPhone, cutoffIso] = params;
+      const cutoffMs = new Date(cutoffIso).getTime();
+      const cnt = state.testSends.filter(
+        (t) =>
+          t.salon_id === salonId &&
+          t.recipient_phone === recipientPhone &&
+          t.status === "SENDING" &&
+          t.wamid === null &&
+          new Date(t.sending_started_at).getTime() > cutoffMs
+      ).length;
+      return { rows: [{ cnt }] };
+    }
+
     // campaign_test_sends hourly quota count
     if (s.startsWith("SELECT COUNT(*)::int AS cnt FROM campaign_test_sends")) {
       const cutoffMs = new Date(params[1]).getTime();
@@ -425,6 +520,25 @@ function createInMemoryDb() {
         .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
         .slice(0, 10);
       return { rows: rows.map((r) => ({ ...r })) };
+    }
+
+    // Immediate ambiguous SENDING -> SENDING_UNKNOWN on dispatch / test_send
+    if (s.startsWith("UPDATE campaign_dispatches SET status = 'SENDING_UNKNOWN'") && s.includes("WHERE id = $1 AND status = 'SENDING'")) {
+      const d = state.dispatches.find((x) => x.id === params[0] && x.status === "SENDING");
+      if (d) {
+        d.status = "SENDING_UNKNOWN";
+        d.meta_error_detail = d.meta_error_detail ?? params[1];
+      }
+      return { rows: d ? [{ ...d }] : [] };
+    }
+
+    if (s.startsWith("UPDATE campaign_test_sends SET status = 'SENDING_UNKNOWN'") && s.includes("WHERE id = $1 AND status = 'SENDING'")) {
+      const t = state.testSends.find((x) => x.id === params[0] && x.status === "SENDING");
+      if (t) {
+        t.status = "SENDING_UNKNOWN";
+        t.meta_error_detail = t.meta_error_detail ?? params[1];
+      }
+      return { rows: t ? [{ ...t }] : [] };
     }
 
     // Stale SENDING reaper (campaign_dispatches + campaign_test_sends)
@@ -1177,7 +1291,7 @@ test("EXP-A: observedBlocker clears ONLY on newer DELIVERED/READ send + D8 fail-
     },
   });
 
-  const b1 = await worker.getObservedBlocker();
+  const b1 = await worker.getObservedBlocker(baseMs);
   assert.equal(b1.code, 131042);
 
   // forceApprove CANNOT override confirmed 131042 billing blocker!
@@ -1197,7 +1311,7 @@ test("EXP-A: observedBlocker clears ONLY on newer DELIVERED/READ send + D8 fail-
     status: "DELIVERED",
     created_at: new Date(baseMs - 60 * 1000).toISOString(),
   });
-  assert.equal(await worker.getObservedBlocker(), null);
+  assert.equal(await worker.getObservedBlocker(baseMs), null);
 
   // D1/D7: LIMITED / NON_EXISTS emits warning (not blocker) when 24h DELIVERED proof exists, and BLOCKED always fails
   phoneHealthOverride = { healthStatus: "LIMITED", nameStatus: "NON_EXISTS" };
@@ -1356,7 +1470,8 @@ test("EXP-B/D/E: tracked test-send DB 10/hr quota, sender monotonicity, test rea
   const alDup = await worker.notifyOwnerOnPause({ campaignId: "camp_1", reason: "3 STOPs", nowMs });
   assert.equal(alDup.skipped, "ALREADY_SENT");
 
-  // After resume reset, billing outage emits critical log without WhatsApp call
+  // After pause + resume reset, billing outage emits critical log without WhatsApp call
+  await worker.setCampaignStatus({ campaignId: "camp_1", status: "PAUSED", pauseReason: "Temporary pause" });
   await worker.setCampaignStatus({ campaignId: "camp_1", status: "ACTIVE" });
   const callsBeforeOutage = alertCalls;
   const alOutage = await worker.notifyOwnerOnPause({ campaignId: "camp_1", reason: "Billing", errorCode: 131042, nowMs });
@@ -1489,7 +1604,722 @@ test("HTTP dual APP_ORIGIN CSRF, GET /api/meta/health, approve 409 blockers, and
     assert.equal(stJson.recentTestSends.length, 1);
     assert.match(stJson.recentTestSends[0].maskedPhone, /^\+91\*{4,}3210$/);
     assert.ok(Array.isArray(stJson.queuePreview.items));
+    assert.equal(stJson.weighting.strategy, "round_robin");
+    assert.equal(stJson.weighting.active, false);
   } finally {
     server.close();
+  }
+});
+
+test("TODOS #2: Thompson sampling stays equal round-robin <500 delivered and weights winners >=500 delivered", async () => {
+  // Config validation
+  assert.throws(() => makeTestConfig({ POSTER_WEIGHTING_MODE: "invalid" }), ConfigStartupError);
+  assert.throws(() => makeTestConfig({ POSTER_WEIGHTING_MIN_DELIVERED: "0" }), ConfigStartupError);
+  assert.throws(() => makeTestConfig({ POSTER_WEIGHTING_MIN_DELIVERED: "abc" }), ConfigStartupError);
+  const cfg = makeTestConfig({ POSTER_WEIGHTING_MODE: "thompson", POSTER_WEIGHTING_MIN_DELIVERED: "500" });
+  assert.equal(cfg.posterWeightingMode, "thompson");
+  assert.equal(cfg.posterWeightingMinDelivered, 500);
+
+  // Deterministic PRNG (Mulberry32)
+  function createSeededRng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a |= 0;
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const posters = [
+    { id: "p_1", slot_index: 1, slogan: "S1" },
+    { id: "p_2", slot_index: 2, slogan: "S2" },
+    { id: "p_3", slot_index: 3, slogan: "S3" },
+    { id: "p_4", slot_index: 4, slogan: "S4" },
+  ];
+
+  // Below 500 delivered (499 total): strictly round-robin even when poster #3 has huge lead rate
+  const underStats = [
+    { poster_id: "p_1", delivered: 125, leads: 1 },
+    { poster_id: "p_2", delivered: 125, leads: 1 },
+    { poster_id: "p_3", delivered: 125, leads: 50 },
+    { poster_id: "p_4", delivered: 124, leads: 1 },
+  ];
+  const underCounts = [0, 0, 0, 0];
+  for (let i = 0; i < 40; i++) {
+    const sel = selectPosterForDispatch({ posters, statsRows: underStats, rotationCursor: i, rngFn: createSeededRng(42) });
+    assert.equal(sel.strategy, "round_robin");
+    assert.equal(sel.active, false);
+    underCounts[sel.poster.slot_index - 1] += 1;
+  }
+  assert.deepEqual(underCounts, [10, 10, 10, 10]);
+
+  // At >= 500 delivered: Thompson sampling shifts traffic heavily toward winning poster #3
+  const overStats = [
+    { poster_id: "p_1", delivered: 125, leads: 2 },
+    { poster_id: "p_2", delivered: 125, leads: 3 },
+    { poster_id: "p_3", delivered: 125, leads: 35 },
+    { poster_id: "p_4", delivered: 125, leads: 2 },
+  ];
+  const rng = createSeededRng(1337);
+  const overCounts = [0, 0, 0, 0];
+  for (let i = 0; i < 200; i++) {
+    const sel = selectPosterForDispatch({ posters, statsRows: overStats, rotationCursor: i, rngFn: rng });
+    assert.equal(sel.strategy, "thompson");
+    assert.equal(sel.active, true);
+    overCounts[sel.poster.slot_index - 1] += 1;
+  }
+  assert.ok(overCounts[2] >= 180, `Expected poster #3 to dominate >=180/200 draws, got ${JSON.stringify(overCounts)}`);
+
+  // Explicit round_robin override keeps equal 25% split even above 500 delivered
+  const forcedCounts = [0, 0, 0, 0];
+  for (let i = 0; i < 20; i++) {
+    const sel = selectPosterForDispatch({ posters, statsRows: overStats, rotationCursor: i, mode: "round_robin" });
+    assert.equal(sel.strategy, "round_robin");
+    assert.equal(sel.active, false);
+    forcedCounts[sel.poster.slot_index - 1] += 1;
+  }
+  assert.deepEqual(forcedCounts, [5, 5, 5, 5]);
+
+  // Worker integration: runDispatchTick uses Thompson sampling once >=500 delivered in DB
+  const db = createInMemoryDb();
+  const nowMs = Date.parse("2026-12-04T06:00:00Z");
+  db.state.campaigns.push({
+    id: "camp_1",
+    salon_id: "salon_test",
+    name: "Thompson Test",
+    status: "ACTIVE",
+    daily_limit: 50,
+    cooldown_days: 14,
+    pilot_mode: true,
+    send_start_hour: 10,
+    send_end_hour: 19,
+    rotation_cursor: 0,
+  });
+  for (let s = 1; s <= 4; s++) {
+    db.state.posters.push({
+      id: `p_${s}`,
+      salon_id: "salon_test",
+      campaign_id: "camp_1",
+      slot_index: s,
+      mime_type: "image/png",
+      image_bytes: VALID_PNG,
+      slogan: `S${s}`,
+      meta_media_id: `m_${s}`,
+      media_uploaded_at: new Date(nowMs).toISOString(),
+    });
+  }
+  // Seed 500 historical delivered dispatches with poster #3 winning (40/125 leads vs 1/125)
+  for (let s = 1; s <= 4; s++) {
+    const leadsTarget = s === 3 ? 40 : 1;
+    for (let k = 0; k < 125; k++) {
+      db.state.dispatches.push({
+        id: `hist_${s}_${k}`,
+        salon_id: "salon_test",
+        campaign_id: "camp_1",
+        poster_id: `p_${s}`,
+        customer_phone: `+9199${String(s)}${String(k).padStart(7, "0")}`,
+        ist_send_date: "2026-12-01",
+        status: "DELIVERED",
+        reply_class: k < leadsTarget ? "LEAD_GENERATED" : null,
+      });
+    }
+  }
+  for (let i = 0; i < 15; i++) {
+    db.state.contacts.push({
+      salon_id: "salon_test",
+      phone_e164: `+9198765400${String(i).padStart(2, "0")}`,
+      display_name: `Guest ${i}`,
+      eligibility_status: "ELIGIBLE",
+      sheet_eligible: true,
+      consent_recorded_at: "2026-11-01T00:00:00Z",
+      opted_out: false,
+      last_contacted_at: null,
+    });
+  }
+
+  const worker = createCampaignWorker({
+    config: cfg,
+    db,
+    metaApi: { sendMarketingTemplate: async () => ({ ok: true, wamid: `w_${Math.random()}` }) },
+    sheetsSync: { enqueueSync: async () => {} },
+    rngFn: createSeededRng(99),
+  });
+
+  const preview = await worker.getNextDispatchPreview({ nowMs });
+  assert.equal(preview.weighting.active, true);
+  assert.equal(preview.weighting.totalDelivered, 500);
+  assert.equal(preview.weighting.topSlotIndex, 3);
+  assert.equal(preview.items[0].posterSlot, 3);
+
+  let p3Ticks = 0;
+  for (let i = 0; i < 10; i++) {
+    const tick = await worker.runDispatchTick({ nowMs, ignoreWindow: true });
+    assert.equal(tick.dispatched, 1);
+    assert.equal(tick.posterStrategy, "thompson");
+    if (tick.posterSlot === 3) p3Ticks += 1;
+  }
+  assert.ok(p3Ticks >= 8, `Expected winner poster #3 in >=8/10 ticks, got ${p3Ticks}`);
+
+  const summary = summarizePosterWeighting({
+    funnelRows: [
+      { slotIndex: 1, delivered: 125, leads: 1 },
+      { slotIndex: 2, delivered: 125, leads: 1 },
+      { slotIndex: 3, delivered: 125, leads: 40 },
+      { slotIndex: 4, delivered: 125, leads: 1 },
+    ],
+  });
+  assert.equal(summary.active, true);
+  assert.equal(summary.topSlotIndex, 3);
+});
+
+test("Phase 3.1: setCampaignStatus enforces state-machine guards, 23505 resume conflict, TOCTOU approve & HTTP slot checks", async () => {
+  const cfg = makeTestConfig();
+  const db = createInMemoryDb();
+  const nowMs = Date.now();
+
+  db.state.campaigns.push(
+    { id: "c_draft", salon_id: "salon_test", name: "Draft", status: "DRAFT", daily_limit: 30, cooldown_days: 14, pilot_mode: true },
+    { id: "c_active", salon_id: "salon_test", name: "Active", status: "ACTIVE", daily_limit: 30, cooldown_days: 14, pilot_mode: true },
+    { id: "c_paused", salon_id: "salon_test", name: "Paused", status: "PAUSED", daily_limit: 30, cooldown_days: 14, pilot_mode: true, pause_alert_sent_at: "2026-12-01T00:00:00Z" },
+    { id: "c_done", salon_id: "salon_test", name: "Done", status: "COMPLETED", daily_limit: 30, cooldown_days: 14, pilot_mode: true },
+    { id: "c_arch", salon_id: "salon_test", name: "Arch", status: "ARCHIVED", daily_limit: 30, cooldown_days: 14, pilot_mode: true }
+  );
+
+  const worker = createCampaignWorker({
+    config: cfg,
+    db,
+    metaApi: {
+      getMetaHealth: async () => ({
+        graphReachable: true,
+        wabaIdConfigured: true,
+        phone: { status: "CONNECTED", qualityRating: "GREEN", healthStatus: "AVAILABLE", nameStatus: "APPROVED" },
+        waba: { accountReviewStatus: "APPROVED" },
+        templates: {
+          marketing: { name: cfg.marketingTemplateName, language: "en", status: "APPROVED" },
+          ownerDigest: { name: cfg.ownerDigestTemplateName, language: "en", status: "APPROVED" },
+          alert: { name: cfg.alertTemplateName, language: "en", status: "APPROVED" },
+        },
+      }),
+      uploadPosterMedia: async () => ({ mediaId: "m_ok" }),
+    },
+    sheetsSync: { enqueueSync: async () => {} },
+  });
+
+  // Invalid target / missing campaign
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_draft", status: "BOGUS" }), { statusCode: 400 });
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "missing", status: "PAUSED" }), { statusCode: 404 });
+
+  // All 8 guarded state-matrix transitions rejected with 409
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_draft", status: "PAUSED" }), { statusCode: 409 });
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_draft", status: "ACTIVE" }), { statusCode: 409 });
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_done", status: "PAUSED" }), { statusCode: 409 });
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_done", status: "ACTIVE" }), { statusCode: 409 });
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_done", status: "ARCHIVED" }), { statusCode: 409 });
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_arch", status: "PAUSED" }), { statusCode: 409 });
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_arch", status: "ACTIVE" }), { statusCode: 409 });
+
+  // PAUSED -> ACTIVE while c_active is still ACTIVE catches PG 23505 as 409
+  await assert.rejects(() => worker.setCampaignStatus({ campaignId: "c_paused", status: "ACTIVE", nowMs }), { statusCode: 409 });
+
+  // Archive c_active cleanly (ACTIVE -> ARCHIVED), then resume c_paused (PAUSED -> ACTIVE) sets circuit_reset_at & clears pause_alert_sent_at
+  const archRes = await worker.setCampaignStatus({ campaignId: "c_active", status: "ARCHIVED", nowMs });
+  assert.equal(archRes.status, "ARCHIVED");
+  const resumed = await worker.setCampaignStatus({ campaignId: "c_paused", status: "ACTIVE", nowMs });
+  assert.equal(resumed.status, "ACTIVE");
+  assert.equal(resumed.pause_alert_sent_at, null);
+  assert.equal(resumed.circuit_reset_at, new Date(nowMs).toISOString());
+
+  // Complete c_paused cleanly (ACTIVE -> COMPLETED)
+  const completed = await worker.setCampaignStatus({ campaignId: "c_paused", status: "COMPLETED", nowMs });
+  assert.equal(completed.status, "COMPLETED");
+
+  // approveCampaign TOCTOU: concurrent poster overwrite clearing meta_media_id before flip -> 409
+  db.state.contacts.push({
+    salon_id: "salon_test",
+    phone_e164: "+919876543210",
+    display_name: "Asha",
+    eligibility_status: "ELIGIBLE",
+    sheet_eligible: true,
+    consent_recorded_at: "2026-11-01T00:00:00Z",
+    opted_out: false,
+    last_contacted_at: null,
+  });
+  for (let s = 1; s <= 4; s++) {
+    db.state.posters.push({
+      id: `p_${s}`,
+      salon_id: "salon_test",
+      campaign_id: "c_draft",
+      slot_index: s,
+      mime_type: "image/png",
+      image_bytes: VALID_PNG,
+      slogan: `Slogan ${s}`,
+      meta_media_id: `media_${s}`,
+      media_uploaded_at: new Date(nowMs).toISOString(),
+    });
+  }
+  const origLock = db.withSalonLock;
+  db.withSalonLock = async (salonId, fn) => {
+    db.state.posters[0].meta_media_id = null; // Simulated concurrent upload clearing media_id
+    return origLock(salonId, fn);
+  };
+  await assert.rejects(() => worker.approveCampaign("c_draft", { nowMs }), { statusCode: 409 });
+  db.withSalonLock = origLock;
+
+  // approveCampaign TOCTOU: last eligible contact opts out before withSalonLock -> 409 NO_ELIGIBLE_CONTACTS (never ReferenceError)
+  db.withSalonLock = async (salonId, fn) => {
+    db.state.contacts[0].opted_out = true;
+    return origLock(salonId, fn);
+  };
+  await assert.rejects(
+    () => worker.approveCampaign("c_draft", { nowMs }),
+    (err) => err instanceof CampaignLifecycleError && err.statusCode === 409 && err.blockers?.[0]?.code === "NO_ELIGIBLE_CONTACTS"
+  );
+  db.withSalonLock = origLock;
+  db.state.contacts[0].opted_out = false;
+
+  // HTTP guards: /resume on DRAFT -> 409, /posters/NaN -> 400, production empty APP_ORIGIN -> 403
+  const prodCfg = makeTestConfig({ NODE_ENV: "production", ADMIN_PASSWORD: "super-secret-password-123", APP_ORIGIN: "" });
+  const app = createApp({
+    config: prodCfg,
+    db,
+    sloganAi: { draftSlogan: async () => ({ slogan: "Ok", provider: "mock" }) },
+    sheetsSync: { getHealthStatus: () => ({}), flushQueue: async () => ({ flushed: 0 }) },
+    campaignWorker: worker,
+    webhookHandler: { handleWebhookPayload: async () => ({}) },
+  });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const auth = "Basic " + Buffer.from("admin:super-secret-password-123").toString("base64");
+  const hdrs = { Authorization: auth, "X-Forwarded-Proto": "https", "X-Requested-With": "fetch", "Content-Type": "application/json" };
+  try {
+    // Empty APP_ORIGIN in production rejects POST even without Origin
+    const rEmptyOrig = await fetch(`${base}/api/campaigns/c_draft/resume`, { method: "POST", headers: hdrs });
+    assert.equal(rEmptyOrig.status, 403);
+
+    // Non-production app checks 409 resume on DRAFT and 400 invalid slot
+    const devApp = createApp({
+      config: cfg,
+      db,
+      sloganAi: { draftSlogan: async () => ({ slogan: "Ok", provider: "mock" }) },
+      sheetsSync: { getHealthStatus: () => ({}), flushQueue: async () => ({ flushed: 0 }) },
+      campaignWorker: worker,
+      webhookHandler: { handleWebhookPayload: async () => ({}) },
+    });
+    const devServer = await new Promise((resolve) => {
+      const s = devApp.listen(0, () => resolve(s));
+    });
+    const devBase = `http://127.0.0.1:${devServer.address().port}`;
+    try {
+      const rDraftResume = await fetch(`${devBase}/api/campaigns/c_draft/resume`, { method: "POST", headers: hdrs });
+      assert.equal(rDraftResume.status, 409);
+
+      const rBadSlotSlogan = await fetch(`${devBase}/api/campaigns/c_draft/posters/notanumber/slogan`, {
+        method: "PUT",
+        headers: hdrs,
+        body: JSON.stringify({ slogan: "Valid slogan" }),
+      });
+      assert.equal(rBadSlotSlogan.status, 400);
+
+      const rBadSlotRegen = await fetch(`${devBase}/api/campaigns/c_draft/posters/5/regenerate`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({}),
+      });
+      assert.equal(rBadSlotRegen.status, 400);
+    } finally {
+      devServer.close();
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test("Phase 3.2: Meta Health 190/RED isolation vs forceApprove & postMessages missing-wamid ambiguity", async () => {
+  const cfg = makeTestConfig({ WABA_ID: "waba_1" });
+
+  // 1. WABA endpoint 500 does NOT mask phone RED or REJECTED marketing template; pagination page 2 fail keeps phone/waba blockers
+  const apiPartial = createMetaApi(cfg, {
+    fetchImpl: async (url) => {
+      if (url.includes(`/${cfg.phoneNumberId}?`)) {
+        return { ok: true, status: 200, json: async () => ({ id: cfg.phoneNumberId, status: "CONNECTED", quality_rating: "RED" }) };
+      }
+      if (url.includes(`/${cfg.wabaId}/message_templates`)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ name: cfg.marketingTemplateName, language: cfg.marketingTemplateLocale, status: "REJECTED" }],
+          }),
+        };
+      }
+      return { ok: false, status: 500, json: async () => ({ error: { message: "WABA timeout" } }) };
+    },
+  });
+  const hPartial = await apiPartial.getMetaHealth({ forceRefresh: true });
+  assert.equal(hPartial.graphReachable, false);
+  assert.equal(hPartial.phone.qualityRating, "RED");
+  assert.equal(hPartial.templates.marketing.status, "REJECTED");
+
+  const db = createInMemoryDb();
+  const nowMs = Date.now();
+  db.state.campaigns.push({ id: "c1", salon_id: "salon_test", name: "AuthCheck", status: "DRAFT", daily_limit: 30, cooldown_days: 14, pilot_mode: true });
+  const wPartial = createCampaignWorker({ config: cfg, db, metaApi: apiPartial });
+  const whPartial = await wPartial.getMetaHealth({ nowMs });
+  assert.equal(whPartial.blockers.some((b) => b.code === "PHONE_QUALITY_RED" && b.hard === true), true);
+  assert.equal(whPartial.blockers.some((b) => b.code === "MARKETING_TEMPLATE_REJECTED" && b.hard === true), true);
+  // forceApprove MUST reject hard blockers even when WABA check failed
+  await assert.rejects(() => wPartial.approveCampaign("c1", { forceApprove: true, nowMs }), { statusCode: 409 });
+
+  // 1b. Pagination page 2+ 500 error preserves ALREADY fetched PHONE_QUALITY_RED & WABA blockers
+  const apiPagedFail = createMetaApi(cfg, {
+    fetchImpl: async (url) => {
+      if (url.includes(`/${cfg.phoneNumberId}?`)) {
+        return { ok: true, status: 200, json: async () => ({ id: cfg.phoneNumberId, status: "CONNECTED", quality_rating: "RED" }) };
+      }
+      if (url.includes("cursor=p2")) {
+        return { ok: false, status: 500, json: async () => ({ error: { message: "Page 2 fail" } }) };
+      }
+      if (url.includes("/message_templates")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [],
+            paging: { next: "https://graph.facebook.com/v21.0/waba_1/message_templates?cursor=p2" },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ id: cfg.wabaId, account_review_status: "APPROVED" }) };
+    },
+  });
+  const wPagedFail = createCampaignWorker({ config: cfg, db, metaApi: apiPagedFail });
+  const whPagedFail = await wPagedFail.getMetaHealth({ nowMs });
+  assert.equal(whPagedFail.graphReachable, false);
+  assert.equal(whPagedFail.phone.qualityRating, "RED");
+  assert.equal(whPagedFail.blockers.some((b) => b.code === "PHONE_QUALITY_RED" && b.hard === true), true);
+
+  // 2. Meta error 190 / 401 -> hard blocker non-overridable by forceApprove
+  const apiAuthErr = createMetaApi(cfg, {
+    fetchImpl: async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: { code: 190, message: "Invalid OAuth 2.0 Access Token" } }),
+    }),
+  });
+  const wAuth = createCampaignWorker({ config: cfg, db, metaApi: apiAuthErr });
+  const whAuth = await wAuth.getMetaHealth({ nowMs });
+  assert.equal(whAuth.blockers.some((b) => b.code === "META_AUTH_INVALID" && b.hard === true), true);
+  await assert.rejects(() => wAuth.approveCampaign("c1", { forceApprove: true, nowMs }), { statusCode: 409 });
+
+  // 3. HTTP 200 missing messages[0].id -> ambiguousNetworkError: true
+  const apiMissingWamid = createMetaApi(cfg, {
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ messaging_product: "whatsapp" }) }),
+  });
+  const sendOut = await apiMissingWamid.sendMarketingTemplate({ to: "+919876543210", customerName: "Asha", slogan: "Glow", mediaId: "m1" });
+  assert.equal(sendOut.ok, false);
+  assert.equal(sendOut.ambiguousNetworkError, true);
+});
+
+test("Phase 3.3: SENDING_UNKNOWN dispatch/test safety, COOLDOWN_PENDING guard, Step 5b fixes & config checks", async () => {
+  // Config bounds (Step 5b + SHEETS_SYNC_INTERVAL_MS)
+  assert.throws(() => makeTestConfig({ POSTER_WEIGHTING_MIN_DELIVERED: "9007199254740993" }), ConfigStartupError);
+  assert.throws(() => makeTestConfig({ SHEETS_SYNC_INTERVAL_MS: "500" }), ConfigStartupError);
+  assert.throws(() => makeTestConfig({ SHEETS_SYNC_INTERVAL_MS: "abc" }), ConfigStartupError);
+  assert.match(SCHEMA_SQL, /circuit_reset_at\s+TIMESTAMPTZ/);
+
+  // Step 5b: poster-optimizer never hangs on rngFn = () => 0 and handles degenerate inputs safely
+  const zeroRng = () => 0;
+  assert.equal(Number.isFinite(sampleGamma(0.5, zeroRng)), true);
+  assert.equal(sampleGamma(0, zeroRng), 0);
+  assert.equal(Number.isFinite(sampleBeta(2, 5, zeroRng)), true);
+  assert.equal(selectPosterForDispatch({ posters: [], rngFn: zeroRng }).strategy, "none");
+  assert.equal(
+    selectPosterForDispatch({ posters: [{ id: "only", slot_index: 1 }], statsRows: [{ slot_index: 1, delivered: 600, leads: 900 }], rngFn: zeroRng }).strategy,
+    "round_robin"
+  );
+
+  const cfg = makeTestConfig();
+  const db = createInMemoryDb();
+  const nowMs = Date.now();
+  db.state.campaigns.push({
+    id: "camp_ambig",
+    salon_id: "salon_test",
+    name: "Ambig Safety",
+    status: "ACTIVE",
+    daily_limit: 10,
+    cooldown_days: 14,
+    pilot_mode: true,
+    send_start_hour: 10,
+    send_end_hour: 19,
+    rotation_cursor: 0,
+  });
+  db.state.posters.push(
+    { id: "p_1", salon_id: "salon_test", campaign_id: "camp_ambig", slot_index: 1, mime_type: "image/png", image_bytes: VALID_PNG, slogan: "S1", meta_media_id: "m1", media_uploaded_at: new Date(nowMs).toISOString() },
+    { id: "p_2", salon_id: "salon_test", campaign_id: "camp_ambig", slot_index: 2, mime_type: "image/png", image_bytes: VALID_PNG, slogan: "S2", meta_media_id: "m2", media_uploaded_at: new Date(nowMs).toISOString() }
+  );
+  // Contact 1 eligible now; Contact 2 in 14-day cooldown
+  db.state.contacts.push(
+    { salon_id: "salon_test", phone_e164: "+919876500001", display_name: "G1", eligibility_status: "ELIGIBLE", sheet_eligible: true, consent_recorded_at: "2026-11-01T00:00:00Z", opted_out: false, last_contacted_at: null },
+    { salon_id: "salon_test", phone_e164: "+919876500002", display_name: "G2", eligibility_status: "ELIGIBLE", sheet_eligible: true, consent_recorded_at: "2026-11-01T00:00:00Z", opted_out: false, last_contacted_at: new Date(nowMs - 2 * 24 * 3600 * 1000).toISOString() }
+  );
+
+  let mode = "ambiguous";
+  let testSendCalls = 0;
+  const worker = createCampaignWorker({
+    config: cfg,
+    db,
+    metaApi: {
+      sendMarketingTemplate: async ({ customerName }) => {
+        if (customerName === "Owner Preview") {
+          testSendCalls += 1;
+          return { ok: false, ambiguousNetworkError: true, errorMessage: "socket reset" };
+        }
+        if (mode === "ambiguous") {
+          return { ok: false, ambiguousNetworkError: true, errorMessage: "socket reset" };
+        }
+        return { ok: true, wamid: "w_ok" };
+      },
+    },
+    sheetsSync: { enqueueSync: async () => {} },
+  });
+
+  // 1. Ambiguous runDispatchTick transitions dispatch to SENDING_UNKNOWN immediately and blocks auto-complete
+  const t1 = await worker.runDispatchTick({ nowMs, ignoreWindow: true });
+  assert.equal(t1.ambiguous, true);
+  assert.equal(db.state.dispatches[0].status, "SENDING_UNKNOWN");
+
+  // 2. Subsequent tick with Contact 2 in cooldown skips as COOLDOWN_PENDING (does NOT mark COMPLETED)
+  const t2 = await worker.runDispatchTick({ nowMs, ignoreWindow: true });
+  assert.equal(t2.skipped, "COOLDOWN_PENDING");
+  assert.equal(db.state.campaigns[0].status, "ACTIVE");
+
+  // 3. Even if Contact 2 loses cooldown, unresolved SENDING_UNKNOWN prevents COMPLETED until resolved
+  db.state.contacts[1].last_contacted_at = new Date(nowMs - 20 * 24 * 3600 * 1000).toISOString();
+  const t3 = await worker.runDispatchTick({ nowMs, ignoreWindow: true });
+  assert.equal(t3.ambiguous, true);
+  const t4 = await worker.runDispatchTick({ nowMs, ignoreWindow: true });
+  assert.equal(t4.skipped, "NO_ELIGIBLE_CONTACTS");
+  assert.equal(db.state.campaigns[0].status, "ACTIVE");
+
+  // 4. sendTestToOwner aborts loop on ambiguousNetworkError after slot 1 and marks SENDING_UNKNOWN
+  const testOut = await worker.sendTestToOwner({ campaignId: "camp_ambig", testPhone: "9876543299", nowMs });
+  assert.equal(testSendCalls, 1);
+  assert.equal(testOut.ambiguous, 1);
+  assert.equal(db.state.testSends.length, 1);
+  assert.equal(db.state.testSends[0].status, "SENDING_UNKNOWN");
+
+  // 5. Concurrent active SENDING test-send for same phone returns 409
+  db.state.testSends.push({
+    id: "t_inflight",
+    salon_id: "salon_test",
+    campaign_id: "camp_ambig",
+    poster_id: "p_1",
+    slot_index: 1,
+    recipient_phone: "+919876543299",
+    wamid: null,
+    status: "SENDING",
+    sending_started_at: new Date(nowMs - 1000).toISOString(),
+    created_at: new Date(nowMs - 1000).toISOString(),
+  });
+  await assert.rejects(() => worker.sendTestToOwner({ campaignId: "camp_ambig", slotIndex: 1, testPhone: "9876543299", nowMs }), { statusCode: 409 });
+
+  // 6. Verify createDatabase exposes withTransaction, reaper preserves <5m and wamid!=NULL rows, & resolve completes campaign
+  const prodDbHandle = createDatabase("postgresql://localhost:5432/test");
+  assert.equal(typeof prodDbHandle.withTransaction, "function");
+  assert.equal(typeof prodDbHandle.withSalonLock, "function");
+
+  // Fresh (<5m) and wamid!=NULL SENDING rows are NOT quarantined by reaper
+  db.state.dispatches.push(
+    { id: "d_fresh_sending", salon_id: "salon_test", campaign_id: "camp_ambig", status: "SENDING", wamid: null, sending_started_at: new Date(nowMs - 30 * 1000).toISOString() },
+    { id: "d_has_wamid_sending", salon_id: "salon_test", campaign_id: "camp_ambig", status: "SENDING", wamid: "w_already", sending_started_at: new Date(nowMs - 10 * 60 * 1000).toISOString() }
+  );
+  const reapedNone = await worker.reapStaleSendingDispatches(nowMs);
+  assert.equal(reapedNone, 0);
+  assert.equal(db.state.dispatches.find((x) => x.id === "d_fresh_sending").status, "SENDING");
+  assert.equal(db.state.dispatches.find((x) => x.id === "d_has_wamid_sending").status, "SENDING");
+  db.state.dispatches = db.state.dispatches.filter((x) => x.id !== "d_fresh_sending" && x.id !== "d_has_wamid_sending");
+
+  await worker.resolveUnknownDispatch({ dispatchId: db.state.dispatches[0].id });
+  await worker.resolveUnknownDispatch({ dispatchId: db.state.dispatches[1].id });
+  const tDone = await worker.runDispatchTick({ nowMs, ignoreWindow: true });
+  assert.equal(tDone.completed, true);
+  assert.equal(db.state.campaigns[0].status, "COMPLETED");
+});
+
+test("F-01: runDispatchTick trips rolling 25% failure circuit breaker on synchronous non-fatal Meta 4xx failures", async () => {
+  const cfg = makeTestConfig();
+  const db = createInMemoryDb();
+  const nowMs = Date.UTC(2026, 11, 23, 6, 0, 0); // 11:30 IST
+
+  db.state.campaigns.push({
+    id: "11111111-1111-4111-8111-111111111111",
+    salon_id: "salon_test",
+    name: "Sync Fail Breaker Test",
+    status: "ACTIVE",
+    daily_limit: 30,
+    cooldown_days: 14,
+    pilot_mode: true,
+    send_start_hour: 10,
+    send_end_hour: 19,
+    rotation_cursor: 0,
+    circuit_reset_at: null,
+  });
+  db.state.posters.push({
+    id: "22222222-2222-4222-8222-222222222222",
+    salon_id: "salon_test",
+    campaign_id: "11111111-1111-4111-8111-111111111111",
+    slot_index: 1,
+    mime_type: "image/jpeg",
+    image_bytes: Buffer.from([0xff, 0xd8, 0xff]),
+    slogan: "20% off Hydra Facial",
+    meta_media_id: "media_1",
+    media_uploaded_at: new Date(nowMs).toISOString(),
+  });
+  for (let i = 1; i <= 5; i++) {
+    db.state.contacts.push({
+      salon_id: "salon_test",
+      phone_e164: `+91987654321${i}`,
+      display_name: `Guest ${i}`,
+      eligibility_status: "ELIGIBLE",
+      sheet_eligible: true,
+      consent_recorded_at: new Date(nowMs - 86400000).toISOString(),
+      opted_out: false,
+      last_contacted_at: null,
+      created_at: new Date(nowMs - (10 - i) * 1000).toISOString(),
+    });
+  }
+
+  const worker = createCampaignWorker({
+    config: cfg,
+    db,
+    metaApi: {
+      sendMarketingTemplate: async () => ({
+        ok: false,
+        status: 400,
+        errorCode: 131008,
+        errorMessage: "Required parameter is missing",
+        isFatalTemplate: false,
+        isFrequencyCap: false,
+        ambiguousNetworkError: false,
+      }),
+    },
+    sheetsSync: { enqueueSync: async () => {} },
+  });
+
+  let lastResult;
+  for (let i = 0; i < 5; i++) {
+    lastResult = await worker.runDispatchTick({ nowMs, ignoreWindow: true });
+  }
+  assert.equal(lastResult.circuitTripped, true);
+  assert.equal(db.state.campaigns[0].status, "PAUSED");
+  assert.match(db.state.campaigns[0].pause_reason, /5\/5 \(100%\) non-131049 failures today/);
+});
+
+test("F-03/F-04/F-06: HTTP API validates campaign integer bounds, UUID route params, and multi-proxy x-forwarded-proto", async () => {
+  const cfg = makeTestConfig({ isProduction: true, appOrigin: "https://panel.example.com" });
+  const baseDb = createInMemoryDb();
+  const guardedQuery = async (sql, params) => {
+    if (Array.isArray(params) && params.includes("not-a-uuid")) {
+      const err = new Error('invalid input syntax for type uuid: "not-a-uuid"');
+      err.code = "22P02";
+      throw err;
+    }
+    return baseDb.query(sql, params);
+  };
+  const db = {
+    ...baseDb,
+    query: guardedQuery,
+    withSalonLock: async (salonId, fn) => baseDb.withSalonLock(salonId, () => fn({ query: guardedQuery })),
+  };
+  const pg22p02 = () => {
+    const err = new Error('invalid input syntax for type uuid: "not-a-uuid"');
+    err.code = "22P02";
+    return err;
+  };
+  const app = createApp({
+    config: cfg,
+    db,
+    sloganAi: { draftSlogan: async () => ({ slogan: "Glow", provider: "gemini", warning: null }) },
+    sheetsSync: { getHealthStatus: () => ({ lastSyncAt: null, lastSyncError: null }), flushQueue: async () => ({ flushed: 0 }) },
+    campaignWorker: {
+      approveCampaign: async (id) => {
+        if (id === "not-a-uuid") throw pg22p02();
+        throw new Error("should not reach worker");
+      },
+      resolveUnknownDispatch: async ({ dispatchId }) => {
+        if (dispatchId === "not-a-uuid") throw pg22p02();
+        throw new Error("should not reach worker");
+      },
+    },
+    webhookHandler: { handleWebhookPayload: async () => ({ statuses: [], messages: [] }) },
+  });
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const basicAuth = "Basic " + Buffer.from("admin:super-secret-password-123").toString("base64");
+  const mutHeaders = {
+    Authorization: basicAuth,
+    "Content-Type": "application/json",
+    "X-Requested-With": "fetch",
+    Origin: "https://panel.example.com",
+    "x-forwarded-proto": "https, http",
+  };
+
+  try {
+    // F-06: comma-separated x-forwarded-proto starting with https should succeed
+    const panelRes = await fetch(`${base}/`, {
+      headers: { Authorization: basicAuth, "x-forwarded-proto": "https, http" },
+    });
+    assert.equal(panelRes.status, 200);
+
+    // F-03: float and zero/out-of-range integer bounds rejected with 400
+    const floatRes = await fetch(`${base}/api/campaigns`, {
+      method: "POST",
+      headers: mutHeaders,
+      body: JSON.stringify({ name: "Float Test", dailyLimit: 10.5 }),
+    });
+    assert.equal(floatRes.status, 400);
+
+    const zeroRes = await fetch(`${base}/api/campaigns`, {
+      method: "POST",
+      headers: mutHeaders,
+      body: JSON.stringify({ name: "Zero Test", dailyLimit: 0 }),
+    });
+    assert.equal(zeroRes.status, 400);
+
+    // F-04: malformed UUID params rejected with 400 before hitting Postgres
+    const badCampPut = await fetch(`${base}/api/campaigns/not-a-uuid`, {
+      method: "PUT",
+      headers: mutHeaders,
+      body: JSON.stringify({ name: "X", dailyLimit: 10, cooldownDays: 14, pilotMode: true }),
+    });
+    assert.equal(badCampPut.status, 400);
+
+    const badApprove = await fetch(`${base}/api/campaigns/not-a-uuid/approve`, {
+      method: "POST",
+      headers: mutHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(badApprove.status, 400);
+
+    const badPosterImg = await fetch(`${base}/api/posters/not-a-uuid/image`, {
+      headers: { Authorization: basicAuth, "x-forwarded-proto": "https" },
+    });
+    assert.equal(badPosterImg.status, 400);
+
+    const badResolve = await fetch(`${base}/api/dispatches/not-a-uuid/resolve`, {
+      method: "POST",
+      headers: mutHeaders,
+      body: JSON.stringify({ note: "ok" }),
+    });
+    assert.equal(badResolve.status, 400);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

@@ -125,6 +125,7 @@ function createSheetsSync({ config, db, sheetsClient = null }) {
   let lastSyncAt = null;
   let lastSyncError = null;
   let lastSyncSummary = null;
+  let inFlightFlush = null;
 
   function getClient() {
     if (!sheetsClient) {
@@ -342,6 +343,16 @@ function createSheetsSync({ config, db, sheetsClient = null }) {
    * the 6 AGENT_OWNED_SHEET_COLUMNS in ONE spreadsheets.values.batchUpdate call.
    */
   async function flushQueue({ limit = 200 } = {}) {
+    if (inFlightFlush) {
+      return inFlightFlush;
+    }
+    inFlightFlush = runFlushQueue({ limit }).finally(() => {
+      inFlightFlush = null;
+    });
+    return inFlightFlush;
+  }
+
+  async function runFlushQueue({ limit = 200 } = {}) {
     const pendingRes = await db.query(
       `SELECT q.phone_e164, q.attempts,
               c.opted_out, c.last_contacted_at, c.last_reply_class, c.last_reply_text,

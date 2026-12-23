@@ -211,3 +211,57 @@ test("flushQueue resolves live E.164 rows after Sheet reordering, coalesces into
   assert.equal(backoffUpdates.length, 2);
   assert.equal(backoffUpdates[0][2], 1); // attempts incremented to 1
 });
+
+test("F-02: flushQueue coalesces concurrent in-process calls via single-flight lock", async () => {
+  const config = makeConfig();
+  const pendingRows = [
+    {
+      phone_e164: "+919876543210",
+      attempts: 0,
+      opted_out: false,
+      last_contacted_at: "2026-12-01T10:00:00.000Z",
+      last_reply_class: null,
+      last_reply_text: null,
+      dispatch_status: "DELIVERED",
+      dispatch_reply_class: null,
+      poster_slot: 1,
+    },
+  ];
+  const db = {
+    query: async (sql) => {
+      const s = sql.replace(/\s+/g, " ").trim();
+      if (s.includes("FROM sheets_sync_queue q")) return { rows: pendingRows };
+      return { rows: [] };
+    },
+  };
+  let batchCalls = 0;
+  const sync = createSheetsSync({
+    config,
+    db,
+    sheetsClient: {
+      spreadsheets: {
+        values: {
+          get: async () => {
+            await new Promise((r) => setTimeout(r, 25));
+            return {
+              data: {
+                values: [
+                  ["Name", "Phone", "Campaign_Eligible", ...AGENT_OWNED_SHEET_COLUMNS],
+                  ["Priya", "9876543210", "YES"],
+                ],
+              },
+            };
+          },
+          batchUpdate: async () => {
+            batchCalls += 1;
+          },
+        },
+      },
+    },
+  });
+
+  const [r1, r2] = await Promise.all([sync.flushQueue(), sync.flushQueue()]);
+  assert.equal(batchCalls, 1);
+  assert.equal(r1.flushed, 1);
+  assert.equal(r2.flushed, 1);
+});

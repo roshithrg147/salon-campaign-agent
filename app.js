@@ -23,7 +23,32 @@ const {
 } = require("./services/slogan-ai");
 const { createSheetsSync, MissingHeaderError } = require("./services/sheets-sync");
 const { createCampaignWorker, CampaignLifecycleError } = require("./services/campaign-worker");
+const { summarizePosterWeighting } = require("./services/poster-optimizer");
 const { createWebhookHandler } = require("./services/webhook-handler");
+
+function parseBoundedInt(raw, fallback, min, max, fieldName) {
+  if (raw === undefined || raw === null || raw === "") {
+    return fallback;
+  }
+  const num = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(num) || num < min || num > max) {
+    const err = new Error(`${fieldName} must be an integer between ${min} and ${max}`);
+    err.statusCode = 400;
+    throw err;
+  }
+  return num;
+}
+
+function sendRouteError(res, err, fallbackStatus = 500) {
+  if (err?.code === "22P02") {
+    return res.status(400).json({ error: "Invalid identifier or parameter syntax" });
+  }
+  const status = err?.statusCode || fallbackStatus;
+  return res.status(status).json({
+    error: err?.message || "Internal server error",
+    ...(err?.blockers ? { blockers: err.blockers } : {}),
+  });
+}
 
 function escapeHtml(str) {
   if (str === null || str === undefined) return "";
@@ -216,7 +241,10 @@ function renderControlPanelHtml(config) {
     </div>
 
     <div class="card">
-      <h2>Live 4-Poster Funnel (<span id="todayHeadline">Today: 0/30</span>)</h2>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+        <h2 style="margin:0;">Live 4-Poster Funnel (<span id="todayHeadline">Today: 0/30</span>)</h2>
+        <span id="weightingBadge" class="status-chip">Equal 25% Split</span>
+      </div>
       <div class="table-wrap">
         <table>
           <thead>
@@ -510,10 +538,23 @@ function renderControlPanelHtml(config) {
       }
     }
 
-    function renderFunnel(funnel, todaySummary) {
+    function renderFunnel(funnel, todaySummary, weighting) {
       document.getElementById("todayHeadline").textContent =
         "Today (" + todaySummary.date + "): " + todaySummary.attempts + "/" + todaySummary.dailyLimit +
         " attempts | Leads: " + todaySummary.leads + " | Opt-Outs: " + todaySummary.optOuts;
+
+      const weightBadge = document.getElementById("weightingBadge");
+      if (weightBadge && weighting) {
+        if (weighting.active) {
+          weightBadge.className = "status-chip ok";
+          weightBadge.textContent = "Thompson Sampling Active (" + weighting.totalDelivered + "/" + weighting.minDelivered + " delivered)";
+        } else {
+          weightBadge.className = "status-chip";
+          weightBadge.textContent = weighting.mode === "round_robin"
+            ? "Equal 25% Split (forced round-robin)"
+            : ("Equal 25% Split (" + weighting.totalDelivered + "/" + weighting.minDelivered + " delivered)");
+        }
+      }
 
       const body = document.getElementById("funnelBody");
       body.innerHTML = "";
@@ -681,7 +722,7 @@ function renderControlPanelHtml(config) {
 
     function maybeManageFastPoll(testRows) {
       const hasPending = (testRows || []).some((r) => r.status === "SENDING" || r.status === "ACCEPTED");
-      if (!hasPending && Date.now() >= fastPollUntilMs) {
+      if (!hasPending || Date.now() >= fastPollUntilMs) {
         stopFastPoll();
       }
     }
@@ -751,7 +792,7 @@ function renderControlPanelHtml(config) {
         " | Posters uploaded: " + uploadedCount + "/4";
 
       renderPosters(c, state.posters);
-      renderFunnel(state.funnel, state.today);
+      renderFunnel(state.funnel, state.today, state.weighting);
       renderUnknowns(state.unknownDispatches);
       renderTestSends(state.recentTestSends);
       renderQueuePreview(state.queuePreview);
@@ -966,8 +1007,11 @@ function createApp(deps) {
       return res.status(500).send("Server misconfigured: admin credentials unset");
     }
     if (config.isProduction) {
-      const proto = req.headers["x-forwarded-proto"] || req.protocol;
-      if (proto !== "https") {
+      const forwardedProto = String(req.headers["x-forwarded-proto"] || req.protocol || "")
+        .split(",")[0]
+        .trim()
+        .toLowerCase();
+      if (forwardedProto !== "https") {
         return res.status(403).send("HTTPS required for Admin Control Panel");
       }
     }
@@ -1225,6 +1269,11 @@ function createApp(deps) {
         optOuts: Number(r.opt_outs),
         replyRate: Number(r.delivered) > 0 ? (Number(r.leads) / Number(r.delivered)) * 100 : 0,
       }));
+      const weighting = summarizePosterWeighting({
+        funnelRows: funnel,
+        mode: config.posterWeightingMode || "thompson",
+        minDelivered: config.posterWeightingMinDelivered || 500,
+      });
 
       res.json({
         campaign,
@@ -1234,6 +1283,7 @@ function createApp(deps) {
           optedOut: Number(contactsRes.rows?.[0]?.opted_out || 0),
         },
         funnel,
+        weighting,
         today: {
           date: todayIso,
           dailyLimit: campaign.daily_limit,
@@ -1272,8 +1322,8 @@ function createApp(deps) {
   app.post("/api/campaigns", async (req, res) => {
     try {
       const name = String(req.body?.name || `Campaign ${getIstTodayIso()}`).trim().slice(0, 120);
-      const dailyLimit = Math.min(500, Math.max(1, Number(req.body?.dailyLimit || 30)));
-      const cooldownDays = Math.min(365, Math.max(1, Number(req.body?.cooldownDays || 14)));
+      const dailyLimit = parseBoundedInt(req.body?.dailyLimit, 30, 1, 500, "dailyLimit");
+      const cooldownDays = parseBoundedInt(req.body?.cooldownDays, 14, 1, 365, "cooldownDays");
       const pilotMode = req.body?.pilotMode !== false;
 
       const created = await db.query(
@@ -1284,34 +1334,39 @@ function createApp(deps) {
       );
       res.status(201).json(created.rows[0]);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      sendRouteError(res, err);
     }
   });
 
   app.put("/api/campaigns/:id", async (req, res) => {
     try {
       const name = String(req.body?.name || "").trim().slice(0, 120);
-      const dailyLimit = Math.min(500, Math.max(1, Number(req.body?.dailyLimit || 30)));
-      const cooldownDays = Math.min(365, Math.max(1, Number(req.body?.cooldownDays || 14)));
+      const dailyLimit = parseBoundedInt(req.body?.dailyLimit, 30, 1, 500, "dailyLimit");
+      const cooldownDays = parseBoundedInt(req.body?.cooldownDays, 14, 1, 365, "cooldownDays");
       const pilotMode = Boolean(req.body?.pilotMode);
 
-      const updated = await db.query(
-        `UPDATE campaigns
-         SET name = COALESCE(NULLIF($3, ''), name),
-             daily_limit = $4,
-             cooldown_days = $5,
-             pilot_mode = $6,
-             updated_at = NOW()
-         WHERE salon_id = $1 AND id = $2 AND status = 'DRAFT'
-         RETURNING *`,
-        [config.salonId, req.params.id, name, dailyLimit, cooldownDays, pilotMode]
-      );
+      const updateFn = async (client) =>
+        client.query(
+          `UPDATE campaigns
+           SET name = COALESCE(NULLIF($3, ''), name),
+               daily_limit = $4,
+               cooldown_days = $5,
+               pilot_mode = $6,
+               updated_at = NOW()
+           WHERE salon_id = $1 AND id = $2 AND status = 'DRAFT'
+           RETURNING *`,
+          [config.salonId, req.params.id, name, dailyLimit, cooldownDays, pilotMode]
+        );
+      const updated =
+        typeof db.withSalonLock === "function"
+          ? await db.withSalonLock(config.salonId, updateFn)
+          : await updateFn(db);
       if (!updated.rows?.length) {
         return res.status(409).json({ error: "Only DRAFT campaigns can be edited" });
       }
       res.json(updated.rows[0]);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      sendRouteError(res, err);
     }
   });
 
@@ -1353,40 +1408,57 @@ function createApp(deps) {
         offerHint,
       });
 
-      const saved = await db.query(
-        `INSERT INTO campaign_posters (
-           salon_id, campaign_id, slot_index, mime_type, image_bytes, image_sha256, offer_hint, slogan
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (campaign_id, slot_index) DO UPDATE
-         SET mime_type = EXCLUDED.mime_type,
-             image_bytes = EXCLUDED.image_bytes,
-             image_sha256 = EXCLUDED.image_sha256,
-             offer_hint = EXCLUDED.offer_hint,
-             slogan = EXCLUDED.slogan,
-             meta_media_id = NULL,
-             media_uploaded_at = NULL
-         RETURNING id, slot_index, mime_type, image_sha256, offer_hint, slogan`,
-        [
-          config.salonId,
-          req.params.id,
-          slot,
-          validated.mimeType,
-          req.file.buffer,
-          validated.sha256,
-          offerHint || null,
-          aiDraft.slogan,
-        ]
-      );
+      const savePoster = async (client) => {
+        const statusCheck = await client.query(
+          `SELECT status FROM campaigns WHERE salon_id = $1 AND id = $2`,
+          [config.salonId, req.params.id]
+        );
+        if (!statusCheck.rows?.length) return { conflict: "Campaign not found", status: 404 };
+        if (statusCheck.rows[0].status !== "DRAFT") {
+          return { conflict: "Creatives are locked once campaign is approved", status: 409 };
+        }
+        const upRes = await client.query(
+          `INSERT INTO campaign_posters (
+             salon_id, campaign_id, slot_index, mime_type, image_bytes, image_sha256, offer_hint, slogan
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (campaign_id, slot_index) DO UPDATE
+           SET mime_type = EXCLUDED.mime_type,
+               image_bytes = EXCLUDED.image_bytes,
+               image_sha256 = EXCLUDED.image_sha256,
+               offer_hint = EXCLUDED.offer_hint,
+               slogan = EXCLUDED.slogan,
+               meta_media_id = NULL,
+               media_uploaded_at = NULL
+           RETURNING id, slot_index, mime_type, image_sha256, offer_hint, slogan`,
+          [
+            config.salonId,
+            req.params.id,
+            slot,
+            validated.mimeType,
+            req.file.buffer,
+            validated.sha256,
+            offerHint || null,
+            aiDraft.slogan,
+          ]
+        );
+        return { row: upRes.rows[0] };
+      };
+      const savedOut =
+        typeof db.withSalonLock === "function"
+          ? await db.withSalonLock(config.salonId, savePoster)
+          : await savePoster(db);
+      if (savedOut.conflict) {
+        return res.status(savedOut.status).json({ error: savedOut.conflict });
+      }
 
       res.status(201).json({
-        poster: saved.rows[0],
+        poster: savedOut.row,
         provider: aiDraft.provider,
         warning: aiDraft.warning,
       });
     } catch (err) {
-      const status = err instanceof InvalidPosterError ? 400 : 500;
-      res.status(status).json({ error: err.message });
+      sendRouteError(res, err, err instanceof InvalidPosterError ? 400 : 500);
     }
   });
 
@@ -1403,12 +1475,17 @@ function createApp(deps) {
       res.setHeader("Content-Disposition", "inline");
       res.send(row.image_bytes);
     } catch (err) {
+      if (err?.code === "22P02") return res.status(400).send("Invalid poster ID");
       res.status(500).send(err.message);
     }
   });
 
   app.put("/api/campaigns/:id/posters/:slot/slogan", async (req, res) => {
     try {
+      const slot = Number(req.params.slot);
+      if (!Number.isInteger(slot) || slot < 1 || slot > 4) {
+        return res.status(400).json({ error: "Poster slot must be between 1 and 4" });
+      }
       const cleanSlogan = sanitizeTemplateParam(req.body?.slogan, { maxLength: 160, fieldName: "slogan" });
       const offerHint = String(req.body?.offerHint || "").trim().slice(0, 200);
       const updated = await db.query(
@@ -1419,26 +1496,29 @@ function createApp(deps) {
            AND p.salon_id = $1 AND p.campaign_id = $2 AND p.slot_index = $3
            AND c.status = 'DRAFT'
          RETURNING p.id, p.slot_index, p.slogan, p.offer_hint`,
-        [config.salonId, req.params.id, Number(req.params.slot), cleanSlogan, offerHint || null]
+        [config.salonId, req.params.id, slot, cleanSlogan, offerHint || null]
       );
       if (!updated.rows?.length) {
         return res.status(409).json({ error: "Poster not found or campaign creatives are locked" });
       }
       res.json(updated.rows[0]);
     } catch (err) {
-      const status = err instanceof TemplateParamError ? 400 : 500;
-      res.status(status).json({ error: err.message });
+      sendRouteError(res, err, err instanceof TemplateParamError ? 400 : 500);
     }
   });
 
   app.post("/api/campaigns/:id/posters/:slot/regenerate", async (req, res) => {
     try {
+      const slot = Number(req.params.slot);
+      if (!Number.isInteger(slot) || slot < 1 || slot > 4) {
+        return res.status(400).json({ error: "Poster slot must be between 1 and 4" });
+      }
       const r = await db.query(
         `SELECT p.id, p.mime_type, p.image_bytes, p.offer_hint, c.status
          FROM campaign_posters p
          JOIN campaigns c ON c.id = p.campaign_id
          WHERE p.salon_id = $1 AND p.campaign_id = $2 AND p.slot_index = $3`,
-        [config.salonId, req.params.id, Number(req.params.slot)]
+        [config.salonId, req.params.id, slot]
       );
       const row = r.rows?.[0];
       if (!row) return res.status(404).json({ error: "Poster not found" });
@@ -1452,14 +1532,21 @@ function createApp(deps) {
       });
 
       if (aiDraft.slogan) {
-        await db.query(
-          `UPDATE campaign_posters SET slogan = $2, offer_hint = $3 WHERE id = $1`,
+        const upRes = await db.query(
+          `UPDATE campaign_posters p
+           SET slogan = $2, offer_hint = $3
+           FROM campaigns c
+           WHERE p.campaign_id = c.id AND p.id = $1 AND c.status = 'DRAFT'
+           RETURNING p.id`,
           [row.id, aiDraft.slogan, offerHint || null]
         );
+        if (!upRes.rows?.length) {
+          return res.status(409).json({ error: "Campaign creatives are locked" });
+        }
       }
       res.json(aiDraft);
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      sendRouteError(res, err);
     }
   });
 
@@ -1480,8 +1567,8 @@ function createApp(deps) {
       });
       res.json(out);
     } catch (err) {
-      const status = err instanceof CampaignLifecycleError || err instanceof TemplateParamError ? err.statusCode || 400 : 500;
-      res.status(status).json({ error: err.message });
+      const fallback = err instanceof CampaignLifecycleError || err instanceof TemplateParamError ? 400 : 500;
+      sendRouteError(res, err, fallback);
     }
   });
 
@@ -1492,11 +1579,8 @@ function createApp(deps) {
       });
       res.json(camp);
     } catch (err) {
-      const status = err instanceof CampaignLifecycleError || err instanceof TemplateParamError ? err.statusCode || 400 : 500;
-      res.status(status).json({
-        error: err.message,
-        ...(err.blockers ? { blockers: err.blockers } : {}),
-      });
+      const fallback = err instanceof CampaignLifecycleError || err instanceof TemplateParamError ? 400 : 500;
+      sendRouteError(res, err, fallback);
     }
   });
 
@@ -1509,7 +1593,7 @@ function createApp(deps) {
       });
       res.json(camp);
     } catch (err) {
-      res.status(err.statusCode || 500).json({ error: err.message });
+      sendRouteError(res, err);
     }
   });
 
@@ -1522,7 +1606,7 @@ function createApp(deps) {
       });
       res.json(camp);
     } catch (err) {
-      res.status(err.statusCode || 500).json({ error: err.message });
+      sendRouteError(res, err);
     }
   });
 
@@ -1534,7 +1618,7 @@ function createApp(deps) {
       });
       res.json(camp);
     } catch (err) {
-      res.status(err.statusCode || 500).json({ error: err.message });
+      sendRouteError(res, err);
     }
   });
 
@@ -1546,7 +1630,7 @@ function createApp(deps) {
       });
       res.json(row);
     } catch (err) {
-      res.status(err.statusCode || 500).json({ error: err.message });
+      sendRouteError(res, err);
     }
   });
 
@@ -1578,11 +1662,19 @@ async function startServer() {
 
   // Coalescing Postgres -> Google Sheets flush loop (every 15s on always-on Railway/Cloud Run)
   let syncTimer = null;
+  let syncInFlight = false;
   if (config.sheetsSyncLoopEnabled) {
     syncTimer = setInterval(() => {
-      sheetsSync.flushQueue().catch((err) => {
-        logEvent("warn", "sheets_flush_loop_error", { error: err.message });
-      });
+      if (syncInFlight) return;
+      syncInFlight = true;
+      sheetsSync
+        .flushQueue()
+        .catch((err) => {
+          logEvent("warn", "sheets_flush_loop_error", { error: err.message });
+        })
+        .finally(() => {
+          syncInFlight = false;
+        });
     }, config.sheetsSyncIntervalMs);
     if (syncTimer.unref) syncTimer.unref();
   }
@@ -1595,7 +1687,33 @@ async function startServer() {
     });
   });
 
-  return { app, server, db, syncTimer };
+  function shutdown(signal) {
+    logEvent("info", "server_shutdown_requested", { signal });
+    if (syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
+    }
+    const forceTimer = setTimeout(() => {
+      logEvent("warn", "server_shutdown_forced", { signal });
+      Promise.resolve(db.close?.()).finally(() => {
+        process.exit(1);
+      });
+    }, 8000);
+    if (forceTimer.unref) forceTimer.unref();
+
+    server.closeIdleConnections?.();
+    server.close(() => {
+      clearTimeout(forceTimer);
+      Promise.resolve(db.close?.()).finally(() => {
+        process.exit(0);
+      });
+    });
+  }
+
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+
+  return { app, server, db, syncTimer, shutdown };
 }
 
 if (require.main === module) {
